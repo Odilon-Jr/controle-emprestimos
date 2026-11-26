@@ -9,6 +9,15 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="Empréstimos">
   <link rel="manifest" href="manifest.webmanifest">
+  <script>
+    // Guarda o convite de instalação para o botão "Instalar app" da tela Backup.
+    // O evento só existe quando o navegador aceita instalar (HTTPS ou localhost).
+    window.__instalarPrompt = null;
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      window.__instalarPrompt = e;
+    });
+  </script>
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <title>Controle de Empréstimos</title>

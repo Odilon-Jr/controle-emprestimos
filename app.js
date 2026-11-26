@@ -14,14 +14,41 @@ const App = (() => {
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
-    db = stored ? JSON.parse(stored) : JSON.parse(JSON.stringify(DEFAULT_DB));
+    let corrompido = false;
+    let dados;
+    try {
+      dados = stored ? JSON.parse(stored) : JSON.parse(JSON.stringify(DEFAULT_DB));
+    } catch (e) {
+      // Dado corrompido não pode deixar o app em branco: segue com banco vazio
+      // e avisa, sem apagar o que está guardado até o usuário agir.
+      dados = JSON.parse(JSON.stringify(DEFAULT_DB));
+      corrompido = true;
+    }
 
-    if (!db._seq) db._seq = { devedores: 0, emprestimos: 0 };
-    if (!db.devedores) db.devedores = [];
-    if (!db.emprestimos) db.emprestimos = [];
+    db = normalizarDb(dados);
 
     setupNav();
     navigateTo('dashboard');
+
+    if (corrompido) {
+      toast('Os dados salvos neste navegador estão corrompidos. Restaure um backup.', 'danger');
+    }
+  }
+
+  // Garante o formato mínimo do banco e impede que novos IDs colidam com os
+  // já existentes (backup antigo sem _seq, ou _seq menor que o maior id).
+  function normalizarDb(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('Formato de backup inválido.');
+    }
+    if (!data._seq) data._seq = { devedores: 0, emprestimos: 0 };
+    if (!Array.isArray(data.devedores)) data.devedores = [];
+    if (!Array.isArray(data.emprestimos)) data.emprestimos = [];
+
+    const maiorId = lista => lista.reduce((maior, item) => Math.max(maior, Number(item && item.id) || 0), 0);
+    data._seq.devedores = Math.max(Number(data._seq.devedores) || 0, maiorId(data.devedores));
+    data._seq.emprestimos = Math.max(Number(data._seq.emprestimos) || 0, maiorId(data.emprestimos));
+    return data;
   }
 
   function save() {
@@ -64,16 +91,22 @@ const App = (() => {
     return months[parseInt(mo, 10) - 1] + '/' + y;
   }
 
-  function addMonthsToMonth(month, offset) {
-    const [y, mo] = month.split('-').map(Number);
-    const d = new Date(y, (mo - 1) + offset, 1);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2,'0')}`;
+  // Soma meses mantendo o dia, mas sem criar data inexistente:
+  // 31/01 -> 28/02 (ou 29 em ano bissexto) -> 31/03.
+  function addMonthsToDate(dateStr, offset) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const base = new Date(y, (m - 1) + offset, 1);
+    const ultimoDia = new Date(base.getFullYear(), base.getMonth() + 1, 0).getDate();
+    const dia = Math.min(d, ultimoDia);
+    return `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-${String(dia).padStart(2, '0')}`;
   }
 
-  function dueDateForMonth(month, day) {
-    const [y, mo] = month.split('-');
-    const d = String(day).padStart(2, '0');
-    return `${y}-${mo}-${d}`;
+  // "A semana" em data local — toISOString() converte para UTC e, à noite no
+  // Brasil, adianta um dia a janela de 7 dias.
+  function dateStrPlusDays(dias) {
+    const d = new Date();
+    d.setDate(d.getDate() + dias);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
   function getDevedor(id) {
@@ -183,9 +216,8 @@ const App = (() => {
     }, 0);
 
     const vencimentoSemana = db.emprestimos.reduce((s, e) => {
-      const semanaLimite = new Date();
-      semanaLimite.setDate(semanaLimite.getDate() + 7);
-      return s + (e.parcelas || []).filter(p => !p.pago && p.due_date >= todayStr() && p.due_date <= semanaLimite.toISOString().slice(0,10)).length;
+      const semanaLimite = dateStrPlusDays(7);
+      return s + (e.parcelas || []).filter(p => !p.pago && p.due_date >= todayStr() && p.due_date <= semanaLimite).length;
     }, 0);
 
     el.innerHTML = `
@@ -229,7 +261,7 @@ const App = (() => {
         </div>
       </div>
       <div class="mt-4">
-        <h4 class="mb-3">Próximos vencimentos</h4>
+        <h4 class="mb-3">Vencimentos em aberto</h4>
         <div class="table-container">
           <table class="table">
             <thead>
@@ -247,8 +279,8 @@ const App = (() => {
               ${getProximosVencimentos().slice(0, 10).map(p => {
                 const devedor = getDevedor(p.devedor_id);
                 const emprestimo = getEmprestimo(p.emprestimo_id);
-                const statusClass = p.due_date === todayStr() ? 'badge-atrasado' : (p.due_date < todayStr() ? 'badge-pendente' : 'badge-pago');
-                const statusText = p.due_date === todayStr() ? 'Hoje' : (p.due_date < todayStr() ? 'Atrasado' : 'A vencer');
+                const statusClass = p.due_date < todayStr() ? 'badge-atrasado' : (p.due_date === todayStr() ? 'badge-pendente' : 'badge-avencer');
+                const statusText = p.due_date < todayStr() ? 'Atrasado' : (p.due_date === todayStr() ? 'Hoje' : 'A vencer');
                 return `
                   <tr>
                     <td>${devedor ? devedor.nome : '—'}</td>
@@ -276,11 +308,12 @@ const App = (() => {
   }
 
   function getProximosVencimentos() {
-    const today = todayStr();
+    // Inclui atrasadas: numa cobrança, o que já venceu é o mais urgente,
+    // e a ordenação por data as deixa em cima.
     const result = [];
     db.emprestimos.forEach(e => {
       (e.parcelas || []).forEach(p => {
-        if (!p.pago && p.due_date >= today) {
+        if (!p.pago) {
           result.push({
             emprestimo_id: e.id,
             devedor_id: e.devedor_id,
@@ -304,7 +337,13 @@ const App = (() => {
     const el = document.getElementById('page-devedores');
     if (!el) return;
 
-    const filtro = (el.querySelector('#filtroNome')?.value || '').toLowerCase().trim();
+    const campoAntes = el.querySelector('#filtroNome');
+    const filtro = (campoAntes?.value || '').toLowerCase().trim();
+    // O render recria o input; guarda foco e cursor para não fechar o teclado
+    // nem perder a posição a cada letra digitada.
+    const tinhaFoco = !!campoAntes && document.activeElement === campoAntes;
+    const cursor = campoAntes ? campoAntes.selectionStart : null;
+    const valorCampo = campoAntes ? campoAntes.value : '';
 
     const lista = db.devedores.filter(d => !filtro || (d.nome || '').toLowerCase().includes(filtro));
 
@@ -365,6 +404,15 @@ const App = (() => {
         </button>
       </div>
     `;
+
+    const campoDepois = el.querySelector('#filtroNome');
+    if (campoDepois) {
+      campoDepois.value = valorCampo;
+      if (tinhaFoco) {
+        campoDepois.focus();
+        if (cursor !== null) campoDepois.setSelectionRange(cursor, cursor);
+      }
+    }
   }
 
   function abrirDevedor() {
@@ -702,7 +750,11 @@ const App = (() => {
                   <button class="btn btn-sm btn-outline" onclick="App.abrirCobranca(${e.id}, ${p.numero})" title="Lembrete">
                     <i class="bi bi-chat-dots-fill me-1"></i>Lembrete
                   </button>
-                ` : ''}
+                ` : `
+                  <button class="btn btn-sm btn-outline" onclick="App.desfazerPagamento(${e.id}, ${p.numero})" title="Desfazer pagamento">
+                    <i class="bi bi-arrow-counterclockwise me-1"></i>Desfazer
+                  </button>
+                `}
               </td>
             </tr>
           `).join('')}
@@ -724,19 +776,16 @@ const App = (() => {
       return;
     }
 
-    const parcelaAmount = total / parcelasCount;
+    const valores = distribuirParcelas(total, parcelasCount);
     const parcelas = [];
-    let dataAtual = data;
     for (let i = 1; i <= parcelasCount; i++) {
       parcelas.push({
         numero: i,
-        amount: arredondarUltimaParcela(total, parcelasCount, i, parcelaAmount),
-        due_date: dataAtual,
+        amount: valores[i - 1],
+        due_date: addMonthsToDate(data, i - 1),
         pago: false,
         paid_date: null
       });
-      const nextMonth = addMonthsToMonth(dataAtual.slice(0,7), 1);
-      dataAtual = dueDateForMonth(nextMonth, parseInt(data.split('-')[2], 10));
     }
 
     if (id) {
@@ -764,12 +813,17 @@ const App = (() => {
     navigateTo('emprestimos');
   }
 
-  function arredondarUltimaParcela(total, totalParcelas, atual, parcelaAmount) {
-    if (atual === totalParcelas) {
-      const somaAnterior = (totalParcelas - 1) * parcelaAmount;
-      return Math.round((total - somaAnterior) * 100) / 100;
+  // Divide em centavos para a soma bater exatamente com o total:
+  // 100 em 3x -> 33,34 + 33,33 + 33,33 (antes dava 99,99).
+  function distribuirParcelas(total, quantidade) {
+    const totalCentavos = Math.round(total * 100);
+    const base = Math.floor(totalCentavos / quantidade);
+    const resto = totalCentavos - base * quantidade;
+    const valores = [];
+    for (let i = 1; i <= quantidade; i++) {
+      valores.push((base + (i <= resto ? 1 : 0)) / 100);
     }
-    return Math.round(parcelaAmount * 100) / 100;
+    return valores;
   }
 
   function excluirEmprestimo(id) {
@@ -814,7 +868,7 @@ const App = (() => {
       const emprestimo = getEmprestimo(p.emprestimo_id);
       const isHoje = p.due_date === todayStr();
       const isAtrasado = p.due_date < todayStr();
-      const statusClass = isHoje ? 'badge-atrasado' : (isAtrasado ? 'badge-pendente' : 'badge-pago');
+      const statusClass = isAtrasado ? 'badge-atrasado' : (isHoje ? 'badge-pendente' : 'badge-avencer');
       const statusText = isHoje ? 'Hoje' : (isAtrasado ? 'Atrasado' : 'A vencer');
 
       return `
@@ -838,9 +892,7 @@ const App = (() => {
     }).join('');
 
     const hoje = todayStr();
-    const semana = new Date();
-    semana.setDate(semana.getDate() + 7);
-    const semanaStr = semana.toISOString().slice(0, 10);
+    const semanaStr = dateStrPlusDays(7);
 
     const nestaSemanana = ordenado.filter(p => p.due_date >= hoje && p.due_date <= semanaStr);
     const atrasados = ordenado.filter(p => p.due_date < hoje);
@@ -907,7 +959,7 @@ const App = (() => {
           </tbody>
         </table>
       </div>
-      <h4 class="mb-3">Próximos vencimentos</h4>
+      <h4 class="mb-3">Próximos 7 dias</h4>
       <div class="table-container">
         <table class="table">
           <thead>
@@ -926,7 +978,7 @@ const App = (() => {
               const devedor = getDevedor(p.devedor_id);
               const emprestimo = getEmprestimo(p.emprestimo_id);
               const isHoje = p.due_date === hoje;
-              const statusClass = isHoje ? 'badge-atrasado' : 'badge-pago';
+              const statusClass = isHoje ? 'badge-pendente' : 'badge-avencer';
               const statusText = isHoje ? 'Hoje' : 'A vencer';
               return `
                 <tr>
@@ -978,8 +1030,8 @@ const App = (() => {
       <div class="mb-2">
         <strong>WhatsApp:</strong>
         <div class="input-group mb-2">
-          <input type="text" class="form-control" value="${mensagem.whats}" readonly>
-          <button class="btn btn-outline" onclick="navigator.clipboard.writeText('${mensagem.whats.replace(/'/g, "\\'")}')" title="Copiar">
+          <input type="text" id="cobWhats" class="form-control" value="${mensagem.whats}" readonly>
+          <button class="btn btn-outline" onclick="App.copiarTexto('cobWhats')" title="Copiar">
             <i class="bi bi-clipboard me-1"></i>Copiar
           </button>
         </div>
@@ -1000,18 +1052,19 @@ const App = (() => {
       <div>
         <strong>Email:</strong>
         <div class="input-group mb-2">
-          <input type="text" class="form-control" value="${mensagem.email.subject}" readonly>
-          <button class="btn btn-outline" onclick="navigator.clipboard.writeText('${mensagem.email.subject.replace(/'/g, "\\'")}')" title="Copiar">
+          <input type="text" id="cobAssunto" class="form-control" value="${mensagem.email.subject}" readonly>
+          <button class="btn btn-outline" onclick="App.copiarTexto('cobAssunto')" title="Copiar">
             <i class="bi bi-clipboard me-1"></i>Copiar
           </button>
         </div>
         <div class="input-group">
-          <textarea class="form-control" rows="3" readonly>${mensagem.email.body}</textarea>
-          <button class="btn btn-outline" onclick="navigator.clipboard.writeText('${mensagem.email.body.replace(/'/g, "\\'")}')" title="Copiar">
+          <textarea id="cobCorpo" class="form-control" rows="3" readonly>${mensagem.email.body}</textarea>
+          <button class="btn btn-outline" onclick="App.copiarTexto('cobCorpo')" title="Copiar">
             <i class="bi bi-clipboard me-1"></i>Copiar
           </button>
         </div>
-        <button class="btn btn-primary mt-2" onclick="App.abrirEmail('${mensagem.email.subject.replace(/'/g, "\\'")}', '${mensagem.email.body.replace(/'/g, "\\'")}', '${devedor ? devedor.email : ''}')">
+        <input type="hidden" id="cobEmailDestino" value="${devedor && devedor.email ? devedor.email : ''}">
+        <button class="btn btn-primary mt-2" onclick="App.abrirEmailCobranca()">
           <i class="bi bi-envelope me-1"></i>Abrir Email
         </button>
       </div>
@@ -1060,6 +1113,24 @@ const App = (() => {
     const encodedBody = encodeURIComponent(body);
     const url = to ? `mailto:${to}?subject=${encodedSubject}&body=${encodedBody}` : `mailto:?subject=${encodedSubject}&body=${encodedBody}`;
     window.location.href = url;
+  }
+
+  // Lê o texto do próprio campo em vez de embutir a mensagem no onclick:
+  // texto com quebra de linha ou aspas invalida o atributo e o botão morre mudo.
+  function copiarTexto(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const texto = el.value !== undefined ? el.value : el.textContent;
+    navigator.clipboard.writeText(texto)
+      .then(() => toast('Texto copiado.', 'success'))
+      .catch(() => toast('Não foi possível copiar. Selecione o texto manualmente.', 'danger'));
+  }
+
+  function abrirEmailCobranca() {
+    const assunto = document.getElementById('cobAssunto');
+    const corpo = document.getElementById('cobCorpo');
+    const destino = document.getElementById('cobEmailDestino');
+    abrirEmail(assunto ? assunto.value : '', corpo ? corpo.value : '', destino ? destino.value.trim() : '');
   }
 
   // ============================================================
@@ -1248,6 +1319,15 @@ const App = (() => {
     }
   }
 
+  // Recarrega a tela em que o usuário está (em vez de pular pro dashboard),
+  // fechando o modal para não ficar mostrando dado velho.
+  function renderizarPaginaAtual() {
+    const ativa = document.querySelector('.page-content.active');
+    const pagina = ativa ? ativa.id.replace('page-', '') : 'dashboard';
+    closeModal();
+    navigateTo(pagina);
+  }
+
   function registrarPagamento(emprestimoId, parcelaNumero) {
     const e = getEmprestimo(emprestimoId);
     if (!e) return;
@@ -1265,7 +1345,24 @@ const App = (() => {
 
     save();
     toast('Pagamento registrado!', 'success');
-    navigateTo('dashboard');
+    renderizarPaginaAtual();
+  }
+
+  function desfazerPagamento(emprestimoId, parcelaNumero) {
+    const e = getEmprestimo(emprestimoId);
+    if (!e) return;
+
+    const p = (e.parcelas || []).find(p => p.numero === parcelaNumero);
+    if (!p || !p.pago) return;
+
+    if (!confirm(`Desfazer o pagamento da ${p.numero}ª parcela de ${fmtBRL(p.amount)}?`)) return;
+
+    p.pago = false;
+    p.paid_date = null;
+
+    save();
+    toast('Pagamento desfeito.', 'warning');
+    renderizarPaginaAtual();
   }
 
   // ============================================================
@@ -1280,6 +1377,14 @@ const App = (() => {
 
     el.innerHTML = `
       <h2 class="mb-3">Backup</h2>
+      <div class="table-container mb-3">
+        <h4 class="mb-3"><i class="bi bi-phone me-2"></i>App no celular</h4>
+        <p class="mb-3">${textoInstalacao()}</p>
+        <button class="btn btn-primary" onclick="App.instalarApp()">
+          <i class="bi bi-download me-1"></i>Instalar app
+        </button>
+      </div>
+
       <div class="table-container">
         <p class="mb-3">Baixe este arquivo para salvar uma cópia dos seus dados. Para restaurar, use o botão "Restaurar backup".</p>
         <div class="mb-3">
@@ -1329,6 +1434,43 @@ const App = (() => {
     `;
   }
 
+  // O Chrome Android só permite instalar em HTTPS ou localhost; abrindo por IP
+  // de rede (http://192.168...) não há instalação possível. Aqui explicamos o
+  // caminho certo em vez de mostrar um botão que não faz nada.
+  function textoInstalacao() {
+    if (window.matchMedia('(display-mode: standalone)').matches) {
+      return 'Você já está usando o app instalado, sem a barra do navegador.';
+    }
+    const local = ['localhost', '127.0.0.1'].includes(location.hostname);
+    if (location.protocol !== 'https:' && !local) {
+      return 'Instalar só funciona no endereço publicado (https), não por IP de rede. '
+        + 'Abra a versão do GitHub Pages neste celular e use este botão.';
+    }
+    if (/iPhone|iPad|iPod/.test(navigator.userAgent)) {
+      return 'No iPhone o Chrome/Safari não instalam por botão: toque em Compartilhar '
+        + 'e depois em "Adicionar à Tela de Início".';
+    }
+    return 'Toque em "Instalar app" para adicionar o atalho na tela inicial e abrir sem a barra do navegador. '
+      + 'Se o botão não abrir nada, use o menu ⋮ do Chrome → "Instalar app".';
+  }
+
+  function instalarApp() {
+    const prompt = window.__instalarPrompt;
+    if (!prompt) {
+      toast(textoInstalacao(), 'warning');
+      return;
+    }
+    prompt.prompt();
+    prompt.userChoice.then((escolha) => {
+      if (escolha.outcome === 'accepted') {
+        window.__instalarPrompt = null;
+        toast('App instalado. Abra pelo ícone na tela inicial.', 'success');
+      } else {
+        toast('Instalação cancelada.', 'warning');
+      }
+    });
+  }
+
   function downloadBackup() {
     const data = JSON.stringify(db, null, 2);
     const blob = new Blob([data], { type: 'application/json' });
@@ -1351,11 +1493,7 @@ const App = (() => {
     reader.onload = e => {
       try {
         const data = JSON.parse(e.target.result);
-        if (!data || typeof data !== 'object') throw new Error('Formato inválido.');
-        db = data;
-        if (!db._seq) db._seq = { devedores: 0, emprestimos: 0 };
-        if (!db.devedores) db.devedores = [];
-        if (!db.emprestimos) db.emprestimos = [];
+        db = normalizarDb(data);
         save();
         toast('Backup restaurado!', 'success');
         navigateTo('dashboard');
@@ -1438,12 +1576,16 @@ const App = (() => {
     abrirWhatsAppCobranca,
     normalizarTelefone,
     abrirEmail,
+    abrirEmailCobranca,
+    copiarTexto,
+    desfazerPagamento,
     salvarTelegram,
     detectarChatId,
     enviarTesteTelegram,
     diagnosticoTelegram,
     enviarCobrancaTelegram,
     registrarPagamento,
+    instalarApp,
     downloadBackup,
     restoreBackup,
     showModal,
