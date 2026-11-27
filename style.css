@@ -158,6 +158,44 @@ body {
   width: 100%;
 }
 
+/* Aviso de versão nova: barra fixa no topo até o usuário recarregar */
+.aviso-atualizacao {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1040;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.9rem;
+  background: #1f6feb;
+  color: #fff;
+  font-size: 0.9rem;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+.aviso-atualizacao > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.aviso-atualizacao .btn {
+  flex: 0 0 auto;
+  color: #0b2b5c;
+  font-weight: 600;
+}
+
+.aviso-atualizacao .btn-fechar {
+  flex: 0 0 auto;
+  background: transparent;
+  border: 0;
+  color: #fff;
+  font-size: 1.2rem;
+  line-height: 1;
+  padding: 0.1rem 0.35rem;
+}
+
 @media (max-width: 768px) {
   #app {
     flex-direction: column;

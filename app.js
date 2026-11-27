@@ -12,6 +12,13 @@ const DEFAULT_DB = {
 const App = (() => {
   let db;
 
+  // Rede de segurança local: a cada save guardamos a versão anterior do banco.
+  // Protege contra edição/exclusão por engano — NÃO protege contra limpar os
+  // dados do site (para isso só o backup em arquivo, fora do navegador).
+  const SNAPSHOT_KEY = 'emprestimos_snapshots';
+  const SNAPSHOT_MAX = 8;
+  const BACKUP_KEY = 'emprestimos_ultimo_backup';
+
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
     let corrompido = false;
@@ -81,7 +88,100 @@ const App = (() => {
   }
 
   function save() {
-    localStorage.setItem('emprestimos_db', JSON.stringify(db));
+    const anteriores = localStorage.getItem('emprestimos_db');
+    const atuais = JSON.stringify(db);
+    if (anteriores && anteriores !== atuais) guardarSnapshot(anteriores);
+    localStorage.setItem('emprestimos_db', atuais);
+  }
+
+  function lerSnapshots() {
+    try {
+      const lista = JSON.parse(localStorage.getItem(SNAPSHOT_KEY));
+      return Array.isArray(lista)
+        ? lista.filter(s => s && typeof s.ts === 'number' && typeof s.dados === 'string')
+        : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function gravarSnapshots(lista) {
+    try {
+      localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(lista));
+      return true;
+    } catch (e) {
+      // Sem espaço: perder as versões automáticas é melhor do que impedir o save.
+      try { localStorage.removeItem(SNAPSHOT_KEY); } catch (e2) { /* ignora */ }
+      return false;
+    }
+  }
+
+  function guardarSnapshot(dadosAnteriores) {
+    if (!dadosAnteriores) return;
+    const lista = lerSnapshots();
+    // Salvar duas vezes sem mudança não pode gastar uma das vagas.
+    if (lista.length && lista[lista.length - 1].dados === dadosAnteriores) return;
+    lista.push({ ts: Date.now(), dados: dadosAnteriores });
+    gravarSnapshots(lista.slice(-SNAPSHOT_MAX));
+  }
+
+  function fmtDataHora(ts) {
+    const d = new Date(ts);
+    const p = n => String(n).padStart(2, '0');
+    return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function resumirSnapshot(snap) {
+    try {
+      const dados = JSON.parse(snap.dados);
+      return {
+        devedores: (dados.devedores || []).length,
+        emprestimos: (dados.emprestimos || []).length
+      };
+    } catch (e) {
+      return { devedores: '?', emprestimos: '?' };
+    }
+  }
+
+  function restaurarSnapshot(ts) {
+    const snap = lerSnapshots().find(s => s.ts === ts);
+    if (!snap) {
+      toast('Versão não encontrada.', 'danger');
+      return;
+    }
+
+    let dados;
+    try {
+      dados = normalizarDb(JSON.parse(snap.dados));
+    } catch (e) {
+      toast('Essa versão está corrompida e não pode ser restaurada.', 'danger');
+      return;
+    }
+
+    if (!confirm(`Restaurar a versão de ${fmtDataHora(ts)}?\n\nOs dados atuais serão substituídos e ficam guardados como versão anterior.`)) return;
+
+    db = dados;
+    save();
+    toast('Versão restaurada.', 'success');
+    navigateTo('dashboard');
+  }
+
+  // Idade do último backup em arquivo (dias de calendário), ou null se nunca houve.
+  function diasDesdeBackup() {
+    const ts = Number(localStorage.getItem(BACKUP_KEY));
+    if (!ts) return null;
+    const antes = new Date(ts);
+    antes.setHours(0, 0, 0, 0);
+    const hoje = new Date();
+    hoje.setHours(0, 0, 0, 0);
+    return Math.max(0, Math.round((hoje - antes) / 86400000));
+  }
+
+  function textoBackup(dias) {
+    if (dias === null) return 'nunca';
+    if (dias === 0) return 'hoje';
+    if (dias === 1) return 'ontem';
+    return `há ${dias} dias`;
   }
 
   function nextId(entity) {
@@ -262,8 +362,26 @@ const App = (() => {
       return s + (e.parcelas || []).filter(p => !p.pago && p.due_date >= todayStr() && p.due_date <= semanaLimite).length;
     }, 0);
 
+    const diasBackup = diasDesdeBackup();
+    const backupVelho = diasBackup === null || diasBackup >= 30;
+    const backupClasse = diasBackup === null
+      ? 'stat-danger'
+      : (diasBackup < 7 ? 'stat-success' : (diasBackup < 30 ? 'stat-warning' : 'stat-danger'));
+
     el.innerHTML = `
       <h2 class="dashboard-title">Dashboard</h2>
+      ${backupVelho ? `
+        <div class="alert alert-warning d-flex flex-wrap align-items-center justify-content-between gap-2">
+          <div>
+            <i class="bi bi-exclamation-triangle-fill me-2"></i>
+            ${diasBackup === null
+              ? 'Você ainda não baixou nenhum backup.'
+              : `Seu último backup foi ${textoBackup(diasBackup)}.`}
+            As versões automáticas ficam neste navegador — se os dados do site forem apagados, elas vão junto.
+          </div>
+          <button class="btn btn-sm btn-outline" onclick="App.navigateTo('backup')">Ir para Backup</button>
+        </div>
+      ` : ''}
       <div class="row g-3">
         <div class="col-md-4">
           <div class="stat-card stat-info">
@@ -299,6 +417,12 @@ const App = (() => {
           <div class="stat-card stat-warning">
             <div class="stat-label">Esta semana</div>
             <div class="stat-value">${vencimentoSemana}</div>
+          </div>
+        </div>
+        <div class="col-md-4">
+          <div class="stat-card ${backupClasse}">
+            <div class="stat-label">Último backup</div>
+            <div class="stat-value">${textoBackup(diasBackup)}</div>
           </div>
         </div>
       </div>
@@ -1416,6 +1540,8 @@ const App = (() => {
     if (!el) return;
 
     const tg = getTelegramConfig();
+    const diasBackup = diasDesdeBackup();
+    const snapshots = lerSnapshots();
 
     el.innerHTML = `
       <h2 class="mb-3">Backup</h2>
@@ -1429,6 +1555,7 @@ const App = (() => {
 
       <div class="table-container">
         <p class="mb-3">Baixe este arquivo para salvar uma cópia dos seus dados. Para restaurar, use o botão "Restaurar backup".</p>
+        <p class="small text-muted">Último backup: <strong>${textoBackup(diasBackup)}</strong>.</p>
         <div class="mb-3">
           <button class="btn btn-primary" onclick="App.downloadBackup()">
             <i class="bi bi-download me-1"></i>Baixar backup
@@ -1440,6 +1567,44 @@ const App = (() => {
             <input type="file" accept=".json" class="d-none" onchange="App.restoreBackup(event)">
           </label>
         </div>
+      </div>
+
+      <div class="table-container mt-3">
+        <h4 class="mb-3"><i class="bi bi-clock-history me-2"></i>Versões anteriores (automáticas)</h4>
+        <p class="mb-3">
+          A cada alteração o app guarda aqui a versão anterior do banco, para desfazer uma edição ou
+          exclusão por engano. Ficam as ${SNAPSHOT_MAX} mais recentes, neste navegador.
+          Não substituem o backup em arquivo: se os dados do site forem apagados, elas vão junto.
+        </p>
+        ${snapshots.length ? `
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Quando</th>
+                <th>Devedores</th>
+                <th>Empréstimos</th>
+                <th>Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${snapshots.slice().reverse().map(s => {
+                const resumo = resumirSnapshot(s);
+                return `
+                  <tr>
+                    <td>${fmtDataHora(s.ts)}</td>
+                    <td>${resumo.devedores}</td>
+                    <td>${resumo.emprestimos}</td>
+                    <td>
+                      <button class="btn btn-sm btn-outline" onclick="App.restaurarSnapshot(${s.ts})" title="Restaurar esta versão">
+                        <i class="bi bi-arrow-counterclockwise me-1"></i>Restaurar
+                      </button>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        ` : '<p class="mb-0 text-muted">Nenhuma versão guardada ainda.</p>'}
       </div>
 
       <div class="table-container mt-3">
@@ -1524,7 +1689,9 @@ const App = (() => {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    localStorage.setItem(BACKUP_KEY, String(Date.now()));
     toast('Backup baixado.', 'success');
+    navigateTo('backup');
   }
 
   function restoreBackup(event) {
@@ -1546,6 +1713,46 @@ const App = (() => {
     reader.readAsText(file);
 
     event.target.value = '';
+  }
+
+  // ============================================================
+  // Aviso de versão nova
+  // ============================================================
+
+  // Chamado pelo index.html quando o service worker novo termina de instalar.
+  // Sem isto o app continuaria rodando o código velho até um reload manual.
+  function avisoAtualizacao() {
+    if (document.getElementById('avisoAtualizacao')) return;
+
+    const barra = document.createElement('div');
+    barra.id = 'avisoAtualizacao';
+    barra.className = 'aviso-atualizacao';
+    barra.setAttribute('role', 'status');
+
+    const texto = document.createElement('span');
+    texto.textContent = 'Nova versão disponível.';
+
+    const recarregar = document.createElement('button');
+    recarregar.type = 'button';
+    recarregar.className = 'btn btn-sm btn-light';
+    recarregar.textContent = 'Recarregar';
+    recarregar.onclick = recarregarApp;
+
+    const fechar = document.createElement('button');
+    fechar.type = 'button';
+    fechar.className = 'btn-fechar';
+    fechar.setAttribute('aria-label', 'Agora não');
+    fechar.textContent = '×';
+    fechar.onclick = () => barra.remove();
+
+    barra.appendChild(texto);
+    barra.appendChild(recarregar);
+    barra.appendChild(fechar);
+    document.body.appendChild(barra);
+  }
+
+  function recarregarApp() {
+    window.location.reload();
   }
 
   // ============================================================
@@ -1628,6 +1835,9 @@ const App = (() => {
     enviarCobrancaTelegram,
     registrarPagamento,
     instalarApp,
+    avisoAtualizacao,
+    recarregarApp,
+    restaurarSnapshot,
     downloadBackup,
     restoreBackup,
     showModal,

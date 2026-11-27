@@ -102,9 +102,35 @@
   <script src="app.js"></script>
   <script>
     // Service worker: só funciona em http(s) — em file:// o app abre sem cache offline.
+    // Como os arquivos do app são cache-first, a versão nova só passa a rodar
+    // depois de recarregar. Aqui avisamos assim que o SW novo termina de instalar,
+    // em vez de deixar o usuário recarregar duas vezes e achar que nada mudou.
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('sw.js').catch((err) => {
+        navigator.serviceWorker.register('sw.js').then((reg) => {
+          function avisarAtualizacao() {
+            window.__atualizacaoPronta = true;
+            if (window.App && typeof window.App.avisoAtualizacao === 'function') {
+              window.App.avisoAtualizacao();
+            }
+          }
+
+          function acompanhar(worker) {
+            if (!worker) return;
+            worker.addEventListener('statechange', () => {
+              // Sem controller = primeira instalação: não há nada para atualizar.
+              if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+                avisarAtualizacao();
+              }
+            });
+          }
+
+          acompanhar(reg.installing);
+          reg.addEventListener('updatefound', () => acompanhar(reg.installing));
+
+          // SW já instalado esperando para assumir (versão anterior sem skipWaiting).
+          if (reg.waiting && navigator.serviceWorker.controller) avisarAtualizacao();
+        }).catch((err) => {
           console.warn('Service worker não registrado:', err);
         });
       });
