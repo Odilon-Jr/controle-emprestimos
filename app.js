@@ -29,10 +29,39 @@ const App = (() => {
 
     setupNav();
     navigateTo('dashboard');
+    observarTabelas();
 
     if (corrompido) {
       toast('Os dados salvos neste navegador estão corrompidos. Restaure um backup.', 'danger');
     }
+  }
+
+  // No celular as tabelas viram cartões (ver style.css) e cada célula precisa
+  // do nome da coluna. O CSS não consegue ler o <th>, então copiamos o texto
+  // para data-label em toda tabela que aparecer, inclusive dentro de modais.
+  function rotularTabelas() {
+    document.querySelectorAll('table.table').forEach((tabela) => {
+      const cabecalhos = Array.from(tabela.querySelectorAll('thead th')).map((th) => th.textContent.trim());
+      tabela.querySelectorAll('tbody tr').forEach((linha) => {
+        Array.from(linha.children).forEach((celula, i) => {
+          if (celula.hasAttribute('colspan') || !cabecalhos[i]) return;
+          if (celula.getAttribute('data-label') !== cabecalhos[i]) {
+            celula.setAttribute('data-label', cabecalhos[i]);
+          }
+        });
+      });
+    });
+  }
+
+  function observarTabelas() {
+    rotularTabelas();
+    if (typeof MutationObserver === 'undefined') return;
+    let agendado = false;
+    new MutationObserver(() => {
+      if (agendado) return;
+      agendado = true;
+      setTimeout(() => { agendado = false; rotularTabelas(); }, 0);
+    }).observe(document.body, { childList: true, subtree: true });
   }
 
   // Garante o formato mínimo do banco e impede que novos IDs colidam com os
@@ -62,6 +91,19 @@ const App = (() => {
 
   function fmtBRL(v) {
     return (v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  }
+
+  // Texto do usuário (nome, descrição, e-mail...) antes de entrar em HTML:
+  // sem isso um nome com " quebra o value="..." do formulário e um nome com
+  // <vira tag> é interpretado como HTML em vez de aparecer na tela.
+  // Escapar na exibição, nunca no dado guardado — o backup continua o original.
+  function esc(v) {
+    return String(v === null || v === undefined ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function fmtDate(d) {
@@ -283,8 +325,8 @@ const App = (() => {
                 const statusText = p.due_date < todayStr() ? 'Atrasado' : (p.due_date === todayStr() ? 'Hoje' : 'A vencer');
                 return `
                   <tr>
-                    <td>${devedor ? devedor.nome : '—'}</td>
-                    <td>${emprestimo ? emprestimo.descricao : '—'}</td>
+                    <td>${devedor ? esc(devedor.nome) : '—'}</td>
+                    <td>${emprestimo ? esc(emprestimo.descricao) : '—'}</td>
                     <td>${p.numero}ª</td>
                     <td class="text-success">${fmtBRL(p.amount)}</td>
                     <td>${getVencimentoEmTexto(p)}</td>
@@ -351,10 +393,10 @@ const App = (() => {
       const balance = getDevedorBalance(d.id);
       return `
         <tr>
-          <td><strong>${d.nome || '—'}</strong></td>
-          <td>${d.telefone || '—'}</td>
-          <td>${d.whatsapp || '—'}</td>
-          <td>${d.email || '—'}</td>
+          <td><strong>${esc(d.nome || '—')}</strong></td>
+          <td>${esc(d.telefone || '—')}</td>
+          <td>${esc(d.whatsapp || '—')}</td>
+          <td>${esc(d.email || '—')}</td>
           <td>
             <span class="badge ${balance.aberto > 0 ? 'badge-atrasado' : 'badge-pago'}">${balance.aberto > 0 ? 'Devendo' : 'Quitado'}</span>
           </td>
@@ -453,13 +495,13 @@ const App = (() => {
     const body = `
       <dl class="row mb-0">
         <dt class="col-sm-4">Nome</dt>
-        <dd class="col-sm-8">${d.nome}</dd>
+        <dd class="col-sm-8">${esc(d.nome)}</dd>
         <dt class="col-sm-4">Telefone</dt>
-        <dd class="col-sm-8">${d.telefone || '—'}</dd>
+        <dd class="col-sm-8">${esc(d.telefone || '—')}</dd>
         <dt class="col-sm-4">WhatsApp</dt>
-        <dd class="col-sm-8">${d.whatsapp || '—'}</dd>
+        <dd class="col-sm-8">${esc(d.whatsapp || '—')}</dd>
         <dt class="col-sm-4">Email</dt>
-        <dd class="col-sm-8">${d.email || '—'}</dd>
+        <dd class="col-sm-8">${esc(d.email || '—')}</dd>
         <dt class="col-sm-4">Total emprestado</dt>
         <dd class="col-sm-8">${fmtBRL(balance.emprestado)}</dd>
         <dt class="col-sm-4">Total recebido</dt>
@@ -481,7 +523,7 @@ const App = (() => {
         <tbody>
           ${emprestimos.map(e => `
             <tr>
-              <td>${e.descricao || '—'}</td>
+              <td>${esc(e.descricao || '—')}</td>
               <td>${fmtDate(e.data)}</td>
               <td>${fmtBRL(e.total)}</td>
               <td><span class="badge ${getStatusEmprestimo(e) === 'Quitado' ? 'badge-pago' : (getStatusEmprestimo(e) === 'Atrasado' ? 'badge-atrasado' : 'badge-pendente')}">${getStatusEmprestimo(e)}</span></td>
@@ -506,19 +548,19 @@ const App = (() => {
       <form id="formDevedor">
         <div class="form-group">
           <label for="devedorNome">Nome *</label>
-          <input type="text" id="devedorNome" class="form-control" value="${d.nome}" required>
+          <input type="text" id="devedorNome" class="form-control" value="${esc(d.nome)}" required>
         </div>
         <div class="form-group">
           <label for="devedorTelefone">Telefone</label>
-          <input type="text" id="devedorTelefone" class="form-control" value="${d.telefone || ''}">
+          <input type="text" id="devedorTelefone" class="form-control" value="${esc(d.telefone || '')}">
         </div>
         <div class="form-group">
           <label for="devedorWhatsapp">WhatsApp</label>
-          <input type="text" id="devedorWhatsapp" class="form-control" value="${d.whatsapp || ''}">
+          <input type="text" id="devedorWhatsapp" class="form-control" value="${esc(d.whatsapp || '')}">
         </div>
         <div class="form-group">
           <label for="devedorEmail">Email</label>
-          <input type="email" id="devedorEmail" class="form-control" value="${d.email || ''}">
+          <input type="email" id="devedorEmail" class="form-control" value="${esc(d.email || '')}">
         </div>
       </form>
     `;
@@ -607,8 +649,8 @@ const App = (() => {
 
       return `
         <tr>
-          <td>${devedor ? devedor.nome : '—'}</td>
-          <td>${e.descricao || '—'}</td>
+          <td>${devedor ? esc(devedor.nome) : '—'}</td>
+          <td>${esc(e.descricao || '—')}</td>
           <td>${fmtDate(e.data)}</td>
           <td>${fmtBRL(e.total)}</td>
           <td>${totalParcelas}</td>
@@ -623,7 +665,7 @@ const App = (() => {
       `;
     }).join('');
 
-    const devedoresOptions = db.devedores.map(d => `<option value="${d.id}">${d.nome}</option>`).join('');
+    const devedoresOptions = db.devedores.map(d => `<option value="${d.id}">${esc(d.nome)}</option>`).join('');
 
     el.innerHTML = `
       <h2 class="mb-3">Empréstimos</h2>
@@ -669,7 +711,7 @@ const App = (() => {
   }
 
   function abrirNovoEmprestimo(devedorId) {
-    const devedoresOptions = db.devedores.map(d => `<option value="${d.id}"${d.id === devedorId ? ' selected' : ''}>${d.nome}</option>`).join('');
+    const devedoresOptions = db.devedores.map(d => `<option value="${d.id}"${d.id === devedorId ? ' selected' : ''}>${esc(d.nome)}</option>`).join('');
     const body = `
       <form id="formEmprestimo">
         <div class="form-group">
@@ -718,8 +760,8 @@ const App = (() => {
     const parcelasAbertas = (e.parcelas || []).filter(p => !p.pago);
 
     const body = `
-      <p><strong>Devedor:</strong> ${devedor ? devedor.nome : '—'}</p>
-      <p><strong>Descrição:</strong> ${e.descricao || '—'}</p>
+      <p><strong>Devedor:</strong> ${devedor ? esc(devedor.nome) : '—'}</p>
+      <p><strong>Descrição:</strong> ${esc(e.descricao || '—')}</p>
       <p><strong>Data:</strong> ${fmtDate(e.data)}</p>
       <p><strong>Total:</strong> ${fmtBRL(e.total)}</p>
       <h5 class="mt-4">Parcela paga: ${parcelasPagas.length} / ${parcelasPagas.length + parcelasAbertas.length}</h5>
@@ -873,8 +915,8 @@ const App = (() => {
 
       return `
         <tr>
-          <td>${devedor ? devedor.nome : '—'}</td>
-          <td>${emprestimo ? emprestimo.descricao : '—'}</td>
+          <td>${devedor ? esc(devedor.nome) : '—'}</td>
+          <td>${emprestimo ? esc(emprestimo.descricao) : '—'}</td>
           <td>${p.numero}ª</td>
           <td class="text-success">${fmtBRL(p.amount)}</td>
           <td>${getVencimentoEmTexto(p)}</td>
@@ -939,8 +981,8 @@ const App = (() => {
               const emprestimo = getEmprestimo(p.emprestimo_id);
               return `
                 <tr>
-                  <td>${devedor ? devedor.nome : '—'}</td>
-                  <td>${emprestimo ? emprestimo.descricao : '—'}</td>
+                  <td>${devedor ? esc(devedor.nome) : '—'}</td>
+                  <td>${emprestimo ? esc(emprestimo.descricao) : '—'}</td>
                   <td>${p.numero}ª</td>
                   <td class="text-danger">${fmtBRL(p.amount)}</td>
                   <td>${getVencimentoEmTexto(p)}</td>
@@ -982,8 +1024,8 @@ const App = (() => {
               const statusText = isHoje ? 'Hoje' : 'A vencer';
               return `
                 <tr>
-                  <td>${devedor ? devedor.nome : '—'}</td>
-                  <td>${emprestimo ? emprestimo.descricao : '—'}</td>
+                  <td>${devedor ? esc(devedor.nome) : '—'}</td>
+                  <td>${emprestimo ? esc(emprestimo.descricao) : '—'}</td>
                   <td>${p.numero}ª</td>
                   <td class="text-success">${fmtBRL(p.amount)}</td>
                   <td>${getVencimentoEmTexto(p)}</td>
@@ -1018,10 +1060,10 @@ const App = (() => {
 
     const body = `
       <div class="mb-3">
-        <strong>Devedor:</strong> ${devedor ? devedor.nome : '—'}
+        <strong>Devedor:</strong> ${devedor ? esc(devedor.nome) : '—'}
       </div>
       <div class="mb-3">
-        <strong>Descrição:</strong> ${e.descricao || '—'}
+        <strong>Descrição:</strong> ${esc(e.descricao || '—')}
       </div>
       <div class="mb-3">
         <strong>Parcela ${p.numero}ª:</strong> ${fmtBRL(p.amount)} — Vencimento: ${getVencimentoEmTexto(p)}
@@ -1030,7 +1072,7 @@ const App = (() => {
       <div class="mb-2">
         <strong>WhatsApp:</strong>
         <div class="input-group mb-2">
-          <input type="text" id="cobWhats" class="form-control" value="${mensagem.whats}" readonly>
+          <input type="text" id="cobWhats" class="form-control" value="${esc(mensagem.whats)}" readonly>
           <button class="btn btn-outline" onclick="App.copiarTexto('cobWhats')" title="Copiar">
             <i class="bi bi-clipboard me-1"></i>Copiar
           </button>
@@ -1052,18 +1094,18 @@ const App = (() => {
       <div>
         <strong>Email:</strong>
         <div class="input-group mb-2">
-          <input type="text" id="cobAssunto" class="form-control" value="${mensagem.email.subject}" readonly>
+          <input type="text" id="cobAssunto" class="form-control" value="${esc(mensagem.email.subject)}" readonly>
           <button class="btn btn-outline" onclick="App.copiarTexto('cobAssunto')" title="Copiar">
             <i class="bi bi-clipboard me-1"></i>Copiar
           </button>
         </div>
         <div class="input-group">
-          <textarea id="cobCorpo" class="form-control" rows="3" readonly>${mensagem.email.body}</textarea>
+          <textarea id="cobCorpo" class="form-control" rows="3" readonly>${esc(mensagem.email.body)}</textarea>
           <button class="btn btn-outline" onclick="App.copiarTexto('cobCorpo')" title="Copiar">
             <i class="bi bi-clipboard me-1"></i>Copiar
           </button>
         </div>
-        <input type="hidden" id="cobEmailDestino" value="${devedor && devedor.email ? devedor.email : ''}">
+        <input type="hidden" id="cobEmailDestino" value="${esc(devedor && devedor.email ? devedor.email : '')}">
         <button class="btn btn-primary mt-2" onclick="App.abrirEmailCobranca()">
           <i class="bi bi-envelope me-1"></i>Abrir Email
         </button>

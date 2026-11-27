@@ -230,14 +230,78 @@ body {
     margin-top: 0;
   }
 
-  /* Tabelas largas rolam na horizontal em vez de esmagar as colunas */
   .table-container {
-    overflow-x: auto;
+    overflow-x: visible;
     padding: 0.75rem;
   }
 
+  /* Em 360px a rolagem horizontal cortava colunas no meio (Valor, Situação,
+     E-mail). Aqui cada linha da tabela vira um cartão empilhado, com o nome
+     da coluna vindo do data-label (copiado do <th> por rotularTabelas). */
   .table {
+    display: block;
+    margin-bottom: 0;
     font-size: 0.85rem;
+  }
+
+  .table thead {
+    display: none;
+  }
+
+  .table tbody,
+  .table tr,
+  .table td {
+    display: block;
+    width: 100%;
+  }
+
+  .table tr {
+    background: #252525;
+    border: 1px solid #333;
+    border-radius: 0.5rem;
+    padding: 0.55rem 0.7rem;
+    margin-bottom: 0.55rem;
+  }
+
+  .table tr:last-child {
+    margin-bottom: 0;
+  }
+
+  .table td {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem 0.6rem;
+    border: 0 !important;
+    padding: 0.15rem 0;
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .table td::before {
+    content: attr(data-label);
+    color: #9a9a9a;
+    font-size: 0.78rem;
+    font-weight: 600;
+    text-align: left;
+  }
+
+  /* Célula de ações: os botões vão embaixo, sem rótulo */
+  .table td[data-label="Ações"] {
+    justify-content: flex-start;
+    gap: 0.4rem;
+    padding-top: 0.4rem;
+  }
+
+  .table td[data-label="Ações"]::before,
+  .table td[colspan]::before {
+    display: none;
+  }
+
+  .table td[colspan] {
+    justify-content: center;
+    text-align: center;
   }
 
   /* Alvos de toque confortáveis */
