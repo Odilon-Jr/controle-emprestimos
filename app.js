@@ -18,6 +18,9 @@ const App = (() => {
   const SNAPSHOT_KEY = 'emprestimos_snapshots';
   const SNAPSHOT_MAX = 8;
   const BACKUP_KEY = 'emprestimos_ultimo_backup';
+  // Backup automático no Telegram: 1 arquivo por dia, e só quando algo mudou.
+  const AUTO_KEY = 'emprestimos_backup_auto';
+  const AUTO_MAX_ARQUIVOS = 5;
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
@@ -37,6 +40,9 @@ const App = (() => {
     setupNav();
     navigateTo('dashboard');
     observarTabelas();
+
+    // Se o envio de ontem falhou (ou o app ficou fechado), tenta de novo ao abrir.
+    setTimeout(() => { enviarBackupAutomatico().catch(() => { /* fica no estado */ }); }, 4000);
 
     if (corrompido) {
       toast('Os dados salvos neste navegador estão corrompidos. Restaure um backup.', 'danger');
@@ -92,6 +98,7 @@ const App = (() => {
     const atuais = JSON.stringify(db);
     if (anteriores && anteriores !== atuais) guardarSnapshot(anteriores);
     localStorage.setItem('emprestimos_db', atuais);
+    agendarBackupAutomatico();
   }
 
   function lerSnapshots() {
@@ -166,15 +173,20 @@ const App = (() => {
     navigateTo('dashboard');
   }
 
-  // Idade do último backup em arquivo (dias de calendário), ou null se nunca houve.
-  function diasDesdeBackup() {
-    const ts = Number(localStorage.getItem(BACKUP_KEY));
+  // Dias de calendário desde um instante (0 = hoje), ou null se não houver.
+  function diasDesde(ts) {
     if (!ts) return null;
     const antes = new Date(ts);
     antes.setHours(0, 0, 0, 0);
     const hoje = new Date();
     hoje.setHours(0, 0, 0, 0);
     return Math.max(0, Math.round((hoje - antes) / 86400000));
+  }
+
+  // Idade do último backup em arquivo (dias de calendário), ou null se nunca houve.
+  function diasDesdeBackup() {
+    const ts = Number(localStorage.getItem(BACKUP_KEY));
+    return ts ? diasDesde(ts) : null;
   }
 
   function textoBackup(dias) {
@@ -367,6 +379,7 @@ const App = (() => {
     const backupClasse = diasBackup === null
       ? 'stat-danger'
       : (diasBackup < 7 ? 'stat-success' : (diasBackup < 30 ? 'stat-warning' : 'stat-danger'));
+    const backupAuto = statusBackupAuto();
 
     el.innerHTML = `
       <h2 class="dashboard-title">Dashboard</h2>
@@ -423,6 +436,12 @@ const App = (() => {
           <div class="stat-card ${backupClasse}">
             <div class="stat-label">Último backup</div>
             <div class="stat-value">${textoBackup(diasBackup)}</div>
+          </div>
+        </div>
+        <div class="col-md-4">
+          <div class="stat-card ${backupAuto.classe}">
+            <div class="stat-label">Backup automático</div>
+            <div class="stat-value">${backupAuto.texto}</div>
           </div>
         </div>
       </div>
@@ -1485,13 +1504,214 @@ const App = (() => {
     }
   }
 
+  // ============================================================
+  // Backup automático no Telegram (1x por dia, só quando muda)
+  // ============================================================
+
+  // Guarda o que já foi enviado e os file_id dos últimos arquivos, para
+  // restaurar sem baixar nada na mão. getUpdates não serve para listar esses
+  // arquivos: ele traz o que o bot RECEBE, não o que ele enviou.
+  function lerEstadoAuto() {
+    try {
+      const estado = JSON.parse(localStorage.getItem(AUTO_KEY)) || {};
+      if (!Array.isArray(estado.arquivos)) estado.arquivos = [];
+      return estado;
+    } catch (e) {
+      return { arquivos: [] };
+    }
+  }
+
+  function gravarEstadoAuto(estado) {
+    try {
+      localStorage.setItem(AUTO_KEY, JSON.stringify(estado));
+    } catch (e) {
+      // Sem espaço: o backup manual continua disponível e o app não quebra.
+    }
+  }
+
+  // Hash barato, só para saber se o banco mudou desde o último envio.
+  function hashTexto(texto) {
+    let h = 5381;
+    for (let i = 0; i < texto.length; i++) h = ((h * 33) ^ texto.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+
+  function statusBackupAuto() {
+    const cfg = getTelegramConfig();
+    if (!cfg.token || !cfg.chatId) return { texto: 'não configurado', classe: 'stat-warning' };
+    const estado = lerEstadoAuto();
+    if (estado.erro && estado.erroTs > (estado.ultimoTs || 0)) return { texto: 'falhou', classe: 'stat-danger' };
+    if (!estado.ultimoTs) return { texto: 'nunca', classe: 'stat-danger' };
+    const dias = diasDesde(estado.ultimoTs);
+    const hora = new Date(estado.ultimoTs).toTimeString().slice(0, 5);
+    const texto = dias === 0 ? `hoje ${hora}` : (dias === 1 ? `ontem ${hora}` : `há ${dias} dias`);
+    return { texto, classe: dias <= 2 ? 'stat-success' : (dias <= 7 ? 'stat-warning' : 'stat-danger') };
+  }
+
+  function textoStatusAuto() {
+    const cfg = getTelegramConfig();
+    if (!cfg.token || !cfg.chatId) {
+      return 'Preencha o token e o chat ID no card acima para o envio automático começar.';
+    }
+    const estado = lerEstadoAuto();
+    const partes = [];
+    partes.push(estado.ultimoTs ? `Último envio: ${fmtDataHora(estado.ultimoTs)}.` : 'Nenhum backup automático enviado ainda.');
+    if (estado.erro && estado.erroTs > (estado.ultimoTs || 0)) {
+      partes.push(`A última tentativa falhou: ${estado.erro}.`);
+    }
+    const total = (estado.arquivos || []).length;
+    partes.push(total ? `${total} arquivo(s) enviado(s) e disponível(is) abaixo.` : 'Nenhum arquivo guardado para restaurar.');
+    return partes.join(' ');
+  }
+
+  // sendDocument exige multipart; multipart/form-data é uma requisição CORS
+  // "simples", então não dispara preflight e funciona também fora de servidor.
+  async function telegramEnviarDocumento(cfg, json, dia) {
+    const nome = `emprestimos_backup_${dia}.json`;
+    const form = new FormData();
+    form.append('chat_id', cfg.chatId);
+    form.append('caption', `Backup de ${fmtDate(dia)} — ${db.devedores.length} devedor(es), ${db.emprestimos.length} empréstimo(s).`);
+    form.append('document', new Blob([json], { type: 'application/json' }), nome);
+
+    const resp = await fetch(`https://api.telegram.org/bot${cfg.token}/sendDocument`, { method: 'POST', body: form });
+    const data = await resp.json();
+    if (!data.ok) throw new Error(data.description || 'Falha ao enviar o arquivo.');
+    return data.result;
+  }
+
+  let autoAgendado = false;
+  let autoEnviando = false;
+
+  // Chamado por save(): espera a ação terminar e junta saves seguidos.
+  function agendarBackupAutomatico() {
+    if (autoAgendado) return;
+    autoAgendado = true;
+    setTimeout(() => {
+      autoAgendado = false;
+      enviarBackupAutomatico().catch(() => { /* o erro fica registrado no estado */ });
+    }, 2500);
+  }
+
+  async function enviarBackupAutomatico(forcar) {
+    const cfg = getTelegramConfig();
+    if (!cfg.token || !cfg.chatId) return false;
+    // Banco vazio (primeiro uso ou dados apagados) não gera arquivo inútil.
+    if (!db.devedores.length && !db.emprestimos.length) return false;
+    if (autoEnviando) return false;
+
+    const json = JSON.stringify(db);
+    const hash = hashTexto(json);
+    const estado = lerEstadoAuto();
+    const hoje = todayStr();
+
+    if (!forcar) {
+      if (estado.ultimoDia === hoje) return false;   // já mandou hoje
+      if (estado.ultimoHash === hash) return false;  // nada mudou desde o último envio
+    }
+
+    autoEnviando = true;
+    try {
+      const resultado = await telegramEnviarDocumento(cfg, json, hoje);
+      const doc = (resultado && resultado.document) || {};
+      const registro = {
+        file_id: doc.file_id || '',
+        nome: doc.file_name || `emprestimos_backup_${hoje}.json`,
+        ts: Date.now(),
+        tamanho: doc.file_size || json.length,
+        devedores: db.devedores.length,
+        emprestimos: db.emprestimos.length
+      };
+      estado.ultimoDia = hoje;
+      estado.ultimoHash = hash;
+      estado.ultimoTs = registro.ts;
+      estado.erro = '';
+      estado.erroTs = 0;
+      estado.arquivos = [registro, ...(estado.arquivos || [])]
+        .filter(a => a && a.file_id)
+        .slice(0, AUTO_MAX_ARQUIVOS);
+      gravarEstadoAuto(estado);
+      atualizarStatusAuto();
+      return true;
+    } catch (err) {
+      estado.erro = err.message;
+      estado.erroTs = Date.now();
+      gravarEstadoAuto(estado);
+      atualizarStatusAuto();
+      return false;
+    } finally {
+      autoEnviando = false;
+    }
+  }
+
+  async function enviarBackupAutoAgora() {
+    // Aproveita o clique para salvar o que estiver digitado nos campos do Telegram.
+    const tokenEl = document.getElementById('tgToken');
+    const chatEl = document.getElementById('tgChat');
+    if (tokenEl && chatEl) {
+      saveTelegramConfig({ token: tokenEl.value.trim(), chatId: chatEl.value.trim() });
+    }
+    const cfg = getTelegramConfig();
+    if (!cfg.token || !cfg.chatId) {
+      toast('Informe o token do bot e o seu chat ID.', 'danger');
+      return;
+    }
+    if (!db.devedores.length && !db.emprestimos.length) {
+      toast('Não há dados para enviar ainda.', 'warning');
+      return;
+    }
+    toast('Enviando backup...', 'info');
+    const ok = await enviarBackupAutomatico(true);
+    if (ok) toast('Backup enviado pro seu Telegram.', 'success');
+    else toast('Falha ao enviar: ' + (lerEstadoAuto().erro || 'erro desconhecido'), 'danger');
+    if (paginaAtiva() === 'backup') navigateTo('backup');
+  }
+
+  async function restaurarBackupTelegram(fileId) {
+    const cfg = getTelegramConfig();
+    if (!cfg.token) {
+      toast('Configure o token do bot no card acima.', 'danger');
+      return;
+    }
+    const arquivo = lerEstadoAuto().arquivos.find(a => a.file_id === fileId);
+    if (!arquivo) {
+      toast('Backup não encontrado na lista.', 'danger');
+      return;
+    }
+    if (!confirm(`Restaurar o backup enviado em ${fmtDataHora(arquivo.ts)}?\n\n${arquivo.devedores} devedor(es) e ${arquivo.emprestimos} empréstimo(s). Os dados atuais ficam nas versões anteriores.`)) return;
+
+    try {
+      const info = await telegramApi(cfg.token, 'getFile', { file_id: fileId });
+      const resp = await fetch(`https://api.telegram.org/file/bot${cfg.token}/${info.file_path}`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const texto = await resp.text();
+      db = normalizarDb(JSON.parse(texto));
+      save();
+      toast('Backup do Telegram restaurado.', 'success');
+      navigateTo('dashboard');
+    } catch (err) {
+      toast('Falha ao restaurar do Telegram: ' + err.message + '. Se persistir, baixe o arquivo no chat e use "Restaurar backup".', 'danger');
+    }
+  }
+
+  function atualizarStatusAuto() {
+    const alvo = document.getElementById('autoStatusTexto');
+    if (alvo) alvo.textContent = textoStatusAuto();
+    // O dashboard não tem campos digitáveis: pode ser re-renderizado à vontade.
+    if (paginaAtiva() === 'dashboard' && !document.querySelector('.modal.show')) {
+      navigateTo('dashboard');
+    }
+  }
+
+  function paginaAtiva() {
+    const ativa = document.querySelector('.page-content.active');
+    return ativa ? ativa.id.replace('page-', '') : '';
+  }
+
   // Recarrega a tela em que o usuário está (em vez de pular pro dashboard),
   // fechando o modal para não ficar mostrando dado velho.
   function renderizarPaginaAtual() {
-    const ativa = document.querySelector('.page-content.active');
-    const pagina = ativa ? ativa.id.replace('page-', '') : 'dashboard';
     closeModal();
-    navigateTo(pagina);
+    navigateTo(paginaAtiva() || 'dashboard');
   }
 
   function registrarPagamento(emprestimoId, parcelaNumero) {
@@ -1542,6 +1762,7 @@ const App = (() => {
     const tg = getTelegramConfig();
     const diasBackup = diasDesdeBackup();
     const snapshots = lerSnapshots();
+    const arquivosAuto = lerEstadoAuto().arquivos || [];
 
     el.innerHTML = `
       <h2 class="mb-3">Backup</h2>
@@ -1637,6 +1858,50 @@ const App = (() => {
           </button>
         </div>
         <pre id="tgDiag" class="d-none mt-3" style="white-space:pre-wrap; font-size:.85rem; line-height:1.5; background:rgba(255,255,255,.04); padding:.75rem; border-radius:.5rem; margin:0;"></pre>
+      </div>
+
+      <div class="table-container mt-3">
+        <h4 class="mb-3"><i class="bi bi-shield-check me-2"></i>Backup automático no Telegram</h4>
+        <p class="mb-2">
+          Uma vez por dia, quando algo muda, o app manda o backup em arquivo (<code>.json</code>) para o seu chat
+          com o bot — fora deste navegador. Se os dados do site forem apagados, os arquivos continuam no chat.
+        </p>
+        <p class="mb-3" id="autoStatusTexto">${textoStatusAuto()}</p>
+        <div class="mb-3">
+          <button class="btn btn-primary" onclick="App.enviarBackupAutoAgora()">
+            <i class="bi bi-send me-1"></i>Enviar backup agora
+          </button>
+        </div>
+        ${arquivosAuto.length ? `
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Enviado</th>
+                <th>Conteúdo</th>
+                <th>Tamanho</th>
+                <th>Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${arquivosAuto.map(a => `
+                <tr>
+                  <td>${fmtDataHora(a.ts)}</td>
+                  <td>${a.devedores} devedor(es), ${a.emprestimos} empréstimo(s)</td>
+                  <td>${Math.max(1, Math.round((a.tamanho || 0) / 1024))} KB</td>
+                  <td>
+                    <button class="btn btn-sm btn-outline" onclick="App.restaurarBackupTelegram('${a.file_id}')" title="Restaurar este backup">
+                      <i class="bi bi-arrow-counterclockwise me-1"></i>Restaurar
+                    </button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        ` : '<p class="mb-0 text-muted">Nenhum arquivo automático enviado ainda.</p>'}
+        <p class="small text-muted mt-3 mb-0">
+          Esta lista fica neste navegador. Se ele for apagado, baixe o arquivo do chat no Telegram e use
+          "Restaurar backup" no card acima.
+        </p>
       </div>
     `;
   }
@@ -1833,6 +2098,8 @@ const App = (() => {
     enviarTesteTelegram,
     diagnosticoTelegram,
     enviarCobrancaTelegram,
+    enviarBackupAutoAgora,
+    restaurarBackupTelegram,
     registrarPagamento,
     instalarApp,
     avisoAtualizacao,
