@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v15';
+  const APP_VERSAO = 'v16';
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
@@ -1134,6 +1134,28 @@ const App = (() => {
     const e = getEmprestimo(id);
     if (!e) return;
 
+    // Cobrança de assinatura: o período é derivado das cobranças que existem, então
+    // apagar faria a assinatura lançar o mês de novo. Quem decide é o usuário.
+    if (e.origem === 'assinatura' && e.assinatura_id) {
+      const a = getAssinatura(e.assinatura_id);
+      const periodo = Number(e.periodo) || 0;
+      const venc = a ? vencimentoAssinatura(a, periodo) : e.data;
+      showModal('Excluir cobrança de assinatura', `
+        <p>Esta cobrança foi gerada pela assinatura <strong>${esc(e.descricao || '—')}</strong>
+        (período ${periodoEmTexto(venc)}).</p>
+        <p class="mb-2">A assinatura lança sozinha todo período que não tem cobrança. O que fazer com ${periodoEmTexto(venc)}?</p>
+        <ul class="small text-muted mb-0">
+          <li><strong>Lançar de novo</strong> — apaga este lançamento e a assinatura cria o período outra vez, com o valor e a frequência atuais.</li>
+          <li><strong>Excluir de vez</strong> — o período não volta, mesmo com a assinatura ativa.</li>
+        </ul>
+      `, [
+        { label: 'Lançar de novo', class: 'btn-primary', onclick: `App.excluirCobrancaAssinatura(${id}, false)` },
+        { label: 'Excluir de vez', class: 'btn-danger', onclick: `App.excluirCobrancaAssinatura(${id}, true)` },
+        { label: 'Cancelar', class: 'btn-outline', onclick: 'App.closeModal()' }
+      ]);
+      return;
+    }
+
     const totalParcelas = (e.parcelas || []).length;
     const pagas = (e.parcelas || []).filter(p => p.pago).length;
     if (!confirm(`Excluir o empréstimo "${e.descricao || '—'}" (${totalParcelas} parcela(s), ${pagas} paga(s))?\n\nAs parcelas em aberto somem junto.`)) return;
@@ -1142,6 +1164,37 @@ const App = (() => {
     save();
     closeModal();
     toast('Empréstimo excluído.', 'success');
+    navigateTo('emprestimos');
+  }
+
+  // Chamado pelo modal de exclusão de uma cobrança de assinatura.
+  // ignorarPeriodo = true: grava o período em periodos_ignorados e ele não é
+  // mais lançado; false: apaga e deixa a assinatura recriar o período.
+  function excluirCobrancaAssinatura(id, ignorarPeriodo) {
+    const e = getEmprestimo(id);
+    if (!e) return;
+
+    const assinatura = getAssinatura(e.assinatura_id);
+    if (ignorarPeriodo && assinatura) {
+      const ignorados = Array.isArray(assinatura.periodos_ignorados)
+        ? assinatura.periodos_ignorados
+        : (assinatura.periodos_ignorados = []);
+      const periodo = Number(e.periodo) || 0;
+      if (!ignorados.includes(periodo)) ignorados.push(periodo);
+      ignorados.sort((x, y) => x - y);
+    }
+
+    db.emprestimos = db.emprestimos.filter(x => x.id !== id);
+    save();
+    closeModal();
+
+    // Sem ninguém em aberto a assinatura lança a próxima na hora; com outra
+    // cobrança em aberto, o período volta quando ela for paga (ou por "Gerar agora").
+    const criadas = ignorarPeriodo ? 0 : gerarCobrancasAssinatura();
+    toast(ignorarPeriodo
+      ? 'Cobrança excluída — este período não será lançado de novo.'
+      : (criadas ? 'Cobrança excluída e lançada de novo com os valores atuais da assinatura.' : 'Cobrança excluída.'),
+      'success');
     navigateTo('emprestimos');
   }
 
@@ -1203,6 +1256,58 @@ const App = (() => {
     return db.emprestimos.find(e => e.origem === 'assinatura' && e.assinatura_id === assinaturaId && Number(e.periodo) === Number(periodo));
   }
 
+  function cobrancasAbertasAssinatura(assinaturaId) {
+    return db.emprestimos.filter(e => e.origem === 'assinatura' && e.assinatura_id === assinaturaId &&
+      (e.parcelas || []).some(p => !p.pago));
+  }
+
+  // Primeiro período que ainda não tem cobrança (pulando os excluídos de vez).
+  // É daqui que sai a geração: um período apagado volta a aparecer, em vez de
+  // ficar faltando para sempre como acontecia com o ponteiro periodo_atual.
+  function proximoPeriodoAssinatura(a, inicio = 0) {
+    const ignorados = Array.isArray(a && a.periodos_ignorados) ? a.periodos_ignorados : [];
+    let p = Math.max(0, Number(inicio) || 0);
+    while (p < 5000 && (cobrancaGerada(a.id, p) || ignorados.includes(p))) p++;
+    return p;
+  }
+
+  // O que a assinatura deveria ter lançado agora: todos os períodos já vencidos
+  // (data <= hoje) e, se não sobrou nenhuma cobrança em aberto, a próxima —
+  // mesmo que ainda esteja no futuro. Assim ela nasce com a primeira parcela
+  // já lançada e, paga a atual, a seguinte entra sozinha.
+  function periodosParaGerar(a) {
+    const out = [];
+    if (!a || !a.ativa || !a.primeiro_vencimento) return out;
+
+    const hoje = todayStr();
+    let p = proximoPeriodoAssinatura(a);
+    let voltas = 0;
+    while (voltas++ < 120) {
+      const venc = vencimentoAssinatura(a, p);
+      if (!venc || venc > hoje) break;
+      out.push({ periodo: p, venc });
+      p = proximoPeriodoAssinatura(a, p + 1);
+    }
+
+    if (!out.length && !cobrancasAbertasAssinatura(a.id).length) {
+      const venc = vencimentoAssinatura(a, p);
+      if (venc) out.push({ periodo: p, venc });
+    }
+    return out;
+  }
+
+  // A cobrança que o cliente deve agora é a mais antiga em aberto; sem nenhuma
+  // em aberto, a próxima que a assinatura vai lançar.
+  function proximaCobrancaAssinatura(a) {
+    const abertas = cobrancasAbertasAssinatura(a.id)
+      .map(e => (e.parcelas || []).find(p => !p.pago))
+      .filter(Boolean)
+      .map(p => p.due_date)
+      .sort();
+    if (abertas.length) return { venc: abertas[0], abertas: abertas.length };
+    return { venc: vencimentoAssinatura(a, proximoPeriodoAssinatura(a)), abertas: 0 };
+  }
+
   function criarCobrancaAssinatura(a, periodo) {
     const venc = vencimentoAssinatura(a, periodo);
     db.emprestimos.push({
@@ -1219,25 +1324,19 @@ const App = (() => {
     return venc;
   }
 
-  // Cria todas as cobranças já vencidas. Idempotente: periodo_atual marca até
-  // onde já foi gerado, e cobrancaGerada() confere antes de criar.
+  // Lança o que falta (ver periodosParaGerar). Idempotente: só cria período sem
+  // cobrança, então rodar na abertura e depois de cada pagamento não duplica.
   function gerarCobrancasAssinatura() {
     let criadas = 0;
     listaAssinaturas().forEach(a => {
-      if (!a.ativa || !a.primeiro_vencimento) return;
-      let periodo = Number(a.periodo_atual) || 0;
-      let voltas = 0;
-      // Teto por abertura: data mal preenchida (ex.: 1900) não vira mil cobranças.
-      while (voltas++ < 120) {
-        const venc = vencimentoAssinatura(a, periodo);
-        if (!venc || venc > todayStr()) break;
-        if (!cobrancaGerada(a.id, periodo)) {
-          criarCobrancaAssinatura(a, periodo);
-          criadas++;
-        }
-        periodo++;
-      }
-      a.periodo_atual = periodo;
+      const pendentes = periodosParaGerar(a);
+      if (!pendentes.length) return;
+      pendentes.forEach(item => {
+        criarCobrancaAssinatura(a, item.periodo);
+        criadas++;
+      });
+      // Campo antigo: mantido só para dados/backups antigos continuarem legíveis.
+      a.periodo_atual = proximoPeriodoAssinatura(a);
     });
     if (criadas) save();
     return criadas;
@@ -1277,7 +1376,7 @@ const App = (() => {
 
     const rows = lista.map(a => {
       const devedor = getDevedor(a.devedor_id);
-      const proxima = vencimentoAssinatura(a, Number(a.periodo_atual) || 0);
+      const proxima = proximaCobrancaAssinatura(a);
       return `
         <tr>
           <td>${devedor ? esc(devedor.nome) : '—'}</td>
@@ -1287,7 +1386,7 @@ const App = (() => {
           </td>
           <td>${fmtBRL(a.valor)}</td>
           <td>${freqInfo(a.frequencia).label}</td>
-          <td>${a.ativa ? `${fmtDate(proxima)} <span class="text-muted small">(${periodoEmTexto(proxima)})</span>` : '—'}</td>
+          <td>${a.ativa ? `${fmtDate(proxima.venc)} <span class="text-muted small">(${periodoEmTexto(proxima.venc)}${proxima.abertas > 1 ? ` · ${proxima.abertas} em aberto` : ''})</span>` : '—'}</td>
           <td>
             <button class="btn btn-sm btn-outline" onclick="App.gerarCobrancaAssinaturaAgora(${a.id})" title="Gerar a próxima cobrança agora">
               <i class="bi bi-lightning-charge me-1"></i>Gerar agora
@@ -1372,9 +1471,9 @@ const App = (() => {
           <label class="form-check-label" for="assAtiva">Ativa (gerar cobranças)</label>
         </div>
         <p class="text-muted small mb-0">
-          A cobrança é criada sozinha quando o app é aberto no dia do vencimento (ou depois): se ficou dias sem abrir,
-          as que venceram nesse meio-tempo aparecem juntas. Cada cobrança vira um empréstimo de 1 parcela, com pagamento
-          e lembrete iguais aos outros.
+          A assinatura já nasce com a primeira cobrança lançada, mesmo que o vencimento esteja no futuro. Quando você registra
+          o pagamento, a próxima é criada na hora; e se o app ficar dias sem abrir, as que venceram nesse meio-tempo aparecem
+          juntas. Cada cobrança vira um empréstimo de 1 parcela, com pagamento e lembrete iguais aos outros.
         </p>
       </form>
     `;
@@ -1409,6 +1508,28 @@ const App = (() => {
       return;
     }
 
+    // Primeiro vencimento no passado lança todas as cobranças retroativas de uma
+    // vez: pergunta antes. Cancelar mantém o formulário aberto para corrigir a data.
+    const atual = id ? getAssinatura(id) : null;
+    const candidata = {
+      id: id || 'nova',
+      ativa,
+      frequencia,
+      primeiro_vencimento: primeiroVencimento,
+      periodos_ignorados: atual ? atual.periodos_ignorados : []
+    };
+    const atrasadas = periodosParaGerar(candidata).filter(x => x.venc < todayStr());
+    if (atrasadas.length) {
+      const devedor = getDevedor(devedorId);
+      const soma = valor * atrasadas.length;
+      const aviso = `O primeiro vencimento (${fmtDate(primeiroVencimento)}) está no passado.\n\n` +
+        `Ao salvar, ${atrasadas.length} cobrança(s) já vencidas serão lançadas de uma vez para ` +
+        `${devedor ? devedor.nome : 'o devedor'} — de ${fmtDate(atrasadas[0].venc)} a ` +
+        `${fmtDate(atrasadas[atrasadas.length - 1].venc)}, somando ${fmtBRL(soma)}.\n\n` +
+        `Salvar assim mesmo? (Cancelar deixa o formulário aberto para você corrigir a data.)`;
+      if (!confirm(aviso)) return;
+    }
+
     if (id) {
       const a = getAssinatura(id);
       if (!a) return;
@@ -1420,7 +1541,6 @@ const App = (() => {
       a.ativa = ativa;
       save();
       closeModal();
-      toast('Assinatura atualizada!', 'success');
     } else {
       listaAssinaturas().push({
         id: nextId('assinaturas'),
@@ -1434,8 +1554,11 @@ const App = (() => {
       });
       save();
       closeModal();
-      toast('Assinatura criada!', 'success');
     }
+
+    // Lança já a primeira cobrança (ou todas as atrasadas confirmadas acima).
+    const criadas = gerarCobrancasAssinatura();
+    toast(`${id ? 'Assinatura atualizada' : 'Assinatura criada'}!${criadas ? ` ${criadas} cobrança(s) lançada(s).` : ''}`, 'success');
     navigateTo('emprestimos');
   }
 
@@ -1445,12 +1568,9 @@ const App = (() => {
     const a = getAssinatura(id);
     if (!a) return;
 
-    let periodo = Number(a.periodo_atual) || 0;
-    let voltas = 0;
-    while (cobrancaGerada(a.id, periodo) && voltas++ < 120) periodo++;
-
+    const periodo = proximoPeriodoAssinatura(a);
     const venc = criarCobrancaAssinatura(a, periodo);
-    a.periodo_atual = periodo + 1;
+    a.periodo_atual = proximoPeriodoAssinatura(a);
     save();
     toast(`Cobrança de ${fmtBRL(a.valor)} gerada para ${fmtDate(venc)}.`, 'success');
     navigateTo('emprestimos');
@@ -2176,8 +2296,11 @@ const App = (() => {
     p.pago = true;
     p.paid_date = todayStr();
 
+    // Assinatura: não precisa esperar o vencimento — pagou esta, a próxima entra.
+    const geradas = e.origem === 'assinatura' ? gerarCobrancasAssinatura() : 0;
+
     save();
-    toast('Pagamento registrado!', 'success');
+    toast(geradas ? 'Pagamento registrado! A próxima cobrança da assinatura já foi lançada.' : 'Pagamento registrado!', 'success');
     renderizarPaginaAtual();
   }
 
@@ -2537,6 +2660,7 @@ const App = (() => {
     abrirEditarEmprestimo,
     salvarEmprestimo,
     excluirEmprestimo,
+    excluirCobrancaAssinatura,
     abrirAssinatura,
     salvarAssinatura,
     excluirAssinatura,
