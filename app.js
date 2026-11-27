@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v11';
+  const APP_VERSAO = 'v13';
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
@@ -806,6 +806,12 @@ const App = (() => {
             <button class="btn btn-sm btn-outline" onclick="App.abrirEmprestimo(${e.devedor_id}, ${e.id})" title="Ver parcelas">
               <i class="bi bi-eye me-1"></i>
             </button>
+            <button class="btn btn-sm btn-outline" onclick="App.abrirEditarEmprestimo(${e.id})" title="Editar">
+              <i class="bi bi-pencil me-1"></i>
+            </button>
+            <button class="btn btn-sm btn-outline" onclick="App.excluirEmprestimo(${e.id})" title="Excluir">
+              <i class="bi bi-trash me-1"></i>
+            </button>
           </td>
         </tr>
       `;
@@ -949,24 +955,130 @@ const App = (() => {
         </tbody>
       </table>
     `;
-    showModal(`Empréstimo: ${e.descricao || '—'}`, body, [{ label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' }]);
+    showModal(`Empréstimo: ${e.descricao || '—'}`, body, [
+      { label: '<i class="bi bi-pencil me-1"></i>Editar', class: 'btn-outline', onclick: `App.abrirEditarEmprestimo(${e.id})` },
+      { label: '<i class="bi bi-trash me-1"></i>Excluir', class: 'btn-danger', onclick: `App.excluirEmprestimo(${e.id})` },
+      { label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' }
+    ]);
+  }
+
+  function abrirEditarEmprestimo(id) {
+    const e = getEmprestimo(id);
+    if (!e) return;
+
+    const parcelas = e.parcelas || [];
+    // Com parcela já paga, valor/data/quantidade ficam travados: recalcular
+    // apagaria o histórico de pagamento (e o valor recebido).
+    const temPagas = parcelas.some(p => p.pago);
+    const travado = temPagas ? 'disabled' : '';
+    const devedoresOptions = db.devedores
+      .map(d => `<option value="${d.id}"${d.id === e.devedor_id ? ' selected' : ''}>${esc(d.nome)}</option>`)
+      .join('');
+
+    const body = `
+      <form id="formEmprestimo">
+        <input type="hidden" id="emprestimoTemPagas" value="${temPagas ? '1' : '0'}">
+        <div class="form-group">
+          <label for="emprestimoDevedor">Devedor *</label>
+          <select id="emprestimoDevedor" class="form-select" required>
+            ${devedoresOptions}
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="emprestimoDescricao">Descrição</label>
+          <input type="text" id="emprestimoDescricao" class="form-control" value="${esc(e.descricao || '')}">
+        </div>
+        <div class="form-group">
+          <label for="emprestimoTotal">Valor total (R$) *</label>
+          <input type="number" id="emprestimoTotal" class="form-control" step="0.01" min="0.01" value="${e.total}" required ${travado}>
+        </div>
+        <div class="form-group">
+          <label for="emprestimoData">Data do empréstimo *</label>
+          <input type="date" id="emprestimoData" class="form-control" value="${e.data}" required ${travado}>
+        </div>
+        <div class="form-group">
+          <label for="emprestimoParcelas">Número de parcelas *</label>
+          <input type="number" id="emprestimoParcelas" class="form-control" min="1" value="${parcelas.length || 1}" required ${travado}>
+        </div>
+        ${temPagas ? '<p class="text-muted small mb-0">Este empréstimo já tem parcela paga, então valor, data e número de parcelas estão travados para não alterar o histórico. Para mudá-los, desfaça os pagamentos.</p>' : ''}
+      </form>
+    `;
+    const buttons = [
+      { label: '<i class="bi bi-trash me-1"></i>Excluir', class: 'btn-danger', onclick: `App.excluirEmprestimo(${e.id})` },
+      { label: 'Salvar', class: 'btn-primary', onclick: `App.salvarEmprestimo(${e.id})` },
+      { label: 'Cancelar', class: 'btn-outline', onclick: 'App.closeModal()' }
+    ];
+    showModal('Editar Empréstimo', body, buttons);
   }
 
   function salvarEmprestimo(id) {
     const devedorId = parseInt(document.getElementById('emprestimoDevedor').value, 10);
     const descricao = document.getElementById('emprestimoDescricao').value.trim();
+    const flagPagas = document.getElementById('emprestimoTemPagas');
+    const somenteCabecalho = !!(id && flagPagas && flagPagas.value === '1');
+
+    if (!devedorId) {
+      toast('Selecione o devedor.', 'danger');
+      return;
+    }
+
+    if (id) {
+      const e = getEmprestimo(id);
+      if (!e) return;
+
+      e.devedor_id = devedorId;
+      e.descricao = descricao;
+
+      if (!somenteCabecalho) {
+        const total = parseFloat(document.getElementById('emprestimoTotal').value);
+        const data = document.getElementById('emprestimoData').value;
+        const parcelasCount = parseInt(document.getElementById('emprestimoParcelas').value, 10);
+
+        if (!total || total <= 0 || !data || !parcelasCount || parcelasCount < 1) {
+          toast('Preencha todos os campos obrigatórios.', 'danger');
+          return;
+        }
+
+        e.total = total;
+        e.data = data;
+        e.parcelas = montarParcelas(total, data, parcelasCount);
+      }
+
+      save();
+      closeModal();
+      toast('Empréstimo atualizado!', 'success');
+      navigateTo('emprestimos');
+      return;
+    }
+
     const total = parseFloat(document.getElementById('emprestimoTotal').value);
     const data = document.getElementById('emprestimoData').value;
     const parcelasCount = parseInt(document.getElementById('emprestimoParcelas').value, 10);
 
-    if (!devedorId || !total || total <= 0 || !data || !parcelasCount || parcelasCount < 1) {
+    if (!total || total <= 0 || !data || !parcelasCount || parcelasCount < 1) {
       toast('Preencha todos os campos obrigatórios.', 'danger');
       return;
     }
 
-    const valores = distribuirParcelas(total, parcelasCount);
+    db.emprestimos.push({
+      id: nextId('emprestimos'),
+      devedor_id: devedorId,
+      descricao,
+      total,
+      data,
+      parcelas: montarParcelas(total, data, parcelasCount)
+    });
+
+    save();
+    closeModal();
+    toast('Empréstimo salvo!', 'success');
+    navigateTo('emprestimos');
+  }
+
+  function montarParcelas(total, data, quantidade) {
+    const valores = distribuirParcelas(total, quantidade);
     const parcelas = [];
-    for (let i = 1; i <= parcelasCount; i++) {
+    for (let i = 1; i <= quantidade; i++) {
       parcelas.push({
         numero: i,
         amount: valores[i - 1],
@@ -975,30 +1087,7 @@ const App = (() => {
         paid_date: null
       });
     }
-
-    if (id) {
-      const e = getEmprestimo(id);
-      if (e) {
-        e.descricao = descricao;
-        e.total = total;
-        e.data = data;
-        e.parcelas = parcelas;
-      }
-    } else {
-      db.emprestimos.push({
-        id: nextId('emprestimos'),
-        devedor_id: devedorId,
-        descricao,
-        total,
-        data,
-        parcelas
-      });
-    }
-
-    save();
-    closeModal();
-    toast('Empréstimo salvo!', 'success');
-    navigateTo('emprestimos');
+    return parcelas;
   }
 
   // Divide em centavos para a soma bater exatamente com o total:
@@ -1018,10 +1107,13 @@ const App = (() => {
     const e = getEmprestimo(id);
     if (!e) return;
 
-    if (!confirm(`Excluir o empréstimo "${e.descricao || '—'}"?`)) return;
+    const totalParcelas = (e.parcelas || []).length;
+    const pagas = (e.parcelas || []).filter(p => p.pago).length;
+    if (!confirm(`Excluir o empréstimo "${e.descricao || '—'}" (${totalParcelas} parcela(s), ${pagas} paga(s))?\n\nAs parcelas em aberto somem junto.`)) return;
 
     db.emprestimos = db.emprestimos.filter(x => x.id !== id);
     save();
+    closeModal();
     toast('Empréstimo excluído.', 'success');
     navigateTo('emprestimos');
   }
@@ -1570,7 +1662,8 @@ const App = (() => {
   // sendDocument exige multipart; multipart/form-data é uma requisição CORS
   // "simples", então não dispara preflight e funciona também fora de servidor.
   async function telegramEnviarDocumento(cfg, json, dia) {
-    const nome = `emprestimos_backup_${dia}.json`;
+    // Nome curto de propósito: o chat do Telegram no celular corta nomes longos.
+    const nome = 'data_emp_bck.json';
     const form = new FormData();
     form.append('chat_id', cfg.chatId);
     form.append('caption', `Backup de ${fmtDate(dia)} — ${db.devedores.length} devedor(es), ${db.emprestimos.length} empréstimo(s).`);
@@ -1618,7 +1711,7 @@ const App = (() => {
       const doc = (resultado && resultado.document) || {};
       const registro = {
         file_id: doc.file_id || '',
-        nome: doc.file_name || `emprestimos_backup_${hoje}.json`,
+        nome: doc.file_name || 'data_emp_bck.json',
         ts: Date.now(),
         tamanho: doc.file_size || json.length,
         devedores: db.devedores.length,
@@ -1956,7 +2049,7 @@ const App = (() => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `emprestimos_backup_${todayStr()}.json`;
+    a.download = 'data_emp_bck.json';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2090,6 +2183,7 @@ const App = (() => {
     excluirDevedor,
     abrirNovoEmprestimo,
     abrirEmprestimo,
+    abrirEditarEmprestimo,
     salvarEmprestimo,
     excluirEmprestimo,
     abrirCobranca,
