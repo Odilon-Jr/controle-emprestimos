@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v13';
+  const APP_VERSAO = 'v15';
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
@@ -40,6 +40,11 @@ const App = (() => {
 
     db = normalizarDb(dados);
 
+    // Sem backend, a única hora em que o app existe é quando está aberto: é aqui
+    // que as cobranças de assinatura já vencidas são criadas (inclusive as que
+    // venceram enquanto o app estava fechado).
+    const cobrancasNovas = gerarCobrancasAssinatura();
+
     setupNav();
     navigateTo('dashboard');
     observarTabelas();
@@ -49,6 +54,8 @@ const App = (() => {
 
     if (corrompido) {
       toast('Os dados salvos neste navegador estão corrompidos. Restaure um backup.', 'danger');
+    } else if (cobrancasNovas) {
+      toast(`${cobrancasNovas} cobrança(s) de assinatura gerada(s).`, 'success');
     }
   }
 
@@ -86,13 +93,16 @@ const App = (() => {
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       throw new Error('Formato de backup inválido.');
     }
-    if (!data._seq) data._seq = { devedores: 0, emprestimos: 0 };
+    if (!data._seq) data._seq = { devedores: 0, emprestimos: 0, assinaturas: 0 };
     if (!Array.isArray(data.devedores)) data.devedores = [];
     if (!Array.isArray(data.emprestimos)) data.emprestimos = [];
+    // Backups antigos não têm assinaturas: a lista nasce vazia sem migração.
+    if (!Array.isArray(data.assinaturas)) data.assinaturas = [];
 
     const maiorId = lista => lista.reduce((maior, item) => Math.max(maior, Number(item && item.id) || 0), 0);
     data._seq.devedores = Math.max(Number(data._seq.devedores) || 0, maiorId(data.devedores));
     data._seq.emprestimos = Math.max(Number(data._seq.emprestimos) || 0, maiorId(data.emprestimos));
+    data._seq.assinaturas = Math.max(Number(data._seq.assinaturas) || 0, maiorId(data.assinaturas));
     return data;
   }
 
@@ -264,6 +274,13 @@ const App = (() => {
     const d = new Date();
     d.setDate(d.getDate() + dias);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  // Nome do arquivo de backup: DDMMAAAA_emp_bck.json (ex.: 27112026_emp_bck.json).
+  // Curto de propósito — o chat do Telegram no celular corta nomes longos.
+  function nomeArquivoBackup(dataIso) {
+    const [y, m, d] = (dataIso || todayStr()).split('-');
+    return `${d}${m}${y}_emp_bck.json`;
   }
 
   function getDevedor(id) {
@@ -445,6 +462,12 @@ const App = (() => {
           <div class="stat-card ${backupAuto.classe}">
             <div class="stat-label">Backup automático</div>
             <div class="stat-value">${backupAuto.texto}</div>
+          </div>
+        </div>
+        <div class="col-md-4">
+          <div class="stat-card stat-info">
+            <div class="stat-label">Assinaturas / mês</div>
+            <div class="stat-value" style="font-size:1.05rem;">${fmtBRL(valorMensalAssinaturas())}</div>
           </div>
         </div>
       </div>
@@ -796,7 +819,10 @@ const App = (() => {
       return `
         <tr>
           <td>${devedor ? esc(devedor.nome) : '—'}</td>
-          <td>${esc(e.descricao || '—')}</td>
+          <td>
+            ${esc(e.descricao || '—')}
+            ${e.origem === 'assinatura' ? '<span class="badge badge-avencer">Assinatura</span>' : ''}
+          </td>
           <td>${fmtDate(e.data)}</td>
           <td>${fmtBRL(e.total)}</td>
           <td>${totalParcelas}</td>
@@ -821,6 +847,7 @@ const App = (() => {
 
     el.innerHTML = `
       <h2 class="mb-3">Empréstimos</h2>
+      ${assinaturasHtml()}
       <div class="table-container">
         <div class="row g-2 mb-3">
           <div class="col-md-4">
@@ -1115,6 +1142,330 @@ const App = (() => {
     save();
     closeModal();
     toast('Empréstimo excluído.', 'success');
+    navigateTo('emprestimos');
+  }
+
+  // ============================================================
+  // Assinaturas (cobrança recorrente — Spotify, YouTube, etc.)
+  // ============================================================
+  // A regra em db.assinaturas só descreve a recorrência. Cada cobrança gerada
+  // é um empréstimo normal de 1 parcela, marcado com origem:'assinatura', para
+  // dashboard, Cobranças, pagamento, desfazer, saldo do devedor e backup
+  // funcionarem sem código novo (e sem um segundo fluxo de pagamento).
+
+  const FREQUENCIAS = {
+    semanal: { label: 'Semanal (1 semana)', meses: 0, dias: 7 },
+    quinzenal: { label: 'Quinzenal (2 semanas)', meses: 0, dias: 14 },
+    mensal: { label: 'Mensal (1 mês)', meses: 1, dias: 0 },
+    bimestral: { label: 'Bimestral (2 meses)', meses: 2, dias: 0 },
+    anual: { label: 'Anual (1 ano)', meses: 12, dias: 0 }
+  };
+
+  function freqInfo(f) {
+    return FREQUENCIAS[f] || FREQUENCIAS.mensal;
+  }
+
+  function listaAssinaturas() {
+    return db.assinaturas || (db.assinaturas = []);
+  }
+
+  function getAssinatura(id) {
+    return listaAssinaturas().find(a => a.id === id);
+  }
+
+  // Data local + N dias, em ISO. Não usar toISOString(): é UTC e adianta um
+  // dia à noite no Brasil.
+  function somaDias(dataIso, dias) {
+    const [y, m, d] = dataIso.split('-').map(Number);
+    const dt = new Date(y, m - 1, d + dias);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  }
+
+  // Vencimento do período n (0 = primeiro), sempre calculado a partir do
+  // primeiro vencimento. Somar mês a mês faria 31/01 -> 28/02 -> 28/03 e o
+  // dia 31 nunca voltaria.
+  function vencimentoAssinatura(a, n) {
+    if (!a || !a.primeiro_vencimento) return '';
+    const info = freqInfo(a.frequencia);
+    const periodo = Number(n) || 0;
+    if (info.dias) return somaDias(a.primeiro_vencimento, info.dias * periodo);
+    return addMonthsToDate(a.primeiro_vencimento, info.meses * periodo);
+  }
+
+  function periodoEmTexto(venc) {
+    if (!venc) return '—';
+    const [y, m] = venc.split('-');
+    const meses = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+    return `${meses[parseInt(m, 10) - 1]}/${y}`;
+  }
+
+  function cobrancaGerada(assinaturaId, periodo) {
+    return db.emprestimos.find(e => e.origem === 'assinatura' && e.assinatura_id === assinaturaId && Number(e.periodo) === Number(periodo));
+  }
+
+  function criarCobrancaAssinatura(a, periodo) {
+    const venc = vencimentoAssinatura(a, periodo);
+    db.emprestimos.push({
+      id: nextId('emprestimos'),
+      devedor_id: a.devedor_id,
+      descricao: a.nome,
+      total: a.valor,
+      data: venc,
+      parcelas: [{ numero: 1, amount: a.valor, due_date: venc, pago: false, paid_date: null }],
+      origem: 'assinatura',
+      assinatura_id: a.id,
+      periodo
+    });
+    return venc;
+  }
+
+  // Cria todas as cobranças já vencidas. Idempotente: periodo_atual marca até
+  // onde já foi gerado, e cobrancaGerada() confere antes de criar.
+  function gerarCobrancasAssinatura() {
+    let criadas = 0;
+    listaAssinaturas().forEach(a => {
+      if (!a.ativa || !a.primeiro_vencimento) return;
+      let periodo = Number(a.periodo_atual) || 0;
+      let voltas = 0;
+      // Teto por abertura: data mal preenchida (ex.: 1900) não vira mil cobranças.
+      while (voltas++ < 120) {
+        const venc = vencimentoAssinatura(a, periodo);
+        if (!venc || venc > todayStr()) break;
+        if (!cobrancaGerada(a.id, periodo)) {
+          criarCobrancaAssinatura(a, periodo);
+          criadas++;
+        }
+        periodo++;
+      }
+      a.periodo_atual = periodo;
+    });
+    if (criadas) save();
+    return criadas;
+  }
+
+  // Quanto as assinaturas ativas renderiam por mês (semanal/quinzenal/anual
+  // convertidos), só para o número do dashboard.
+  function valorMensalAssinaturas() {
+    return listaAssinaturas().filter(a => a.ativa).reduce((soma, a) => {
+      const v = Number(a.valor) || 0;
+      switch (a.frequencia) {
+        case 'semanal': return soma + (v * 52 / 12);
+        case 'quinzenal': return soma + (v * 26 / 12);
+        case 'bimestral': return soma + (v / 2);
+        case 'anual': return soma + (v / 12);
+        default: return soma + v;
+      }
+    }, 0);
+  }
+
+  function assinaturasHtml() {
+    const lista = listaAssinaturas();
+    if (!lista.length) {
+      return `
+        <div class="table-container mb-4">
+          <h4 class="mb-2"><i class="bi bi-arrow-repeat me-2"></i>Assinaturas</h4>
+          <p class="text-muted mb-2">
+            Para quando você divide uma conta recorrente (Spotify, YouTube…) e a pessoa te paga todo mês:
+            você define o valor e a frequência, e o app cria a cobrança sozinho a cada vencimento.
+          </p>
+          <button class="btn btn-primary" onclick="App.abrirAssinatura()">
+            <i class="bi bi-plus-lg me-1"></i>Nova assinatura
+          </button>
+        </div>
+      `;
+    }
+
+    const rows = lista.map(a => {
+      const devedor = getDevedor(a.devedor_id);
+      const proxima = vencimentoAssinatura(a, Number(a.periodo_atual) || 0);
+      return `
+        <tr>
+          <td>${devedor ? esc(devedor.nome) : '—'}</td>
+          <td>
+            ${esc(a.nome || '—')}
+            ${a.ativa ? '' : '<span class="badge badge-pendente">Pausada</span>'}
+          </td>
+          <td>${fmtBRL(a.valor)}</td>
+          <td>${freqInfo(a.frequencia).label}</td>
+          <td>${a.ativa ? `${fmtDate(proxima)} <span class="text-muted small">(${periodoEmTexto(proxima)})</span>` : '—'}</td>
+          <td>
+            <button class="btn btn-sm btn-outline" onclick="App.gerarCobrancaAssinaturaAgora(${a.id})" title="Gerar a próxima cobrança agora">
+              <i class="bi bi-lightning-charge me-1"></i>Gerar agora
+            </button>
+            <button class="btn btn-sm btn-outline" onclick="App.abrirAssinatura(${a.id})" title="Editar">
+              <i class="bi bi-pencil me-1"></i>
+            </button>
+            <button class="btn btn-sm btn-outline" onclick="App.excluirAssinatura(${a.id})" title="Excluir">
+              <i class="bi bi-trash me-1"></i>
+            </button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    return `
+      <div class="table-container mb-4">
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+          <h4 class="mb-0"><i class="bi bi-arrow-repeat me-2"></i>Assinaturas</h4>
+          <span class="text-muted small">${fmtBRL(valorMensalAssinaturas())} por mês (ativas)</span>
+        </div>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Devedor</th>
+              <th>Assinatura</th>
+              <th>Valor</th>
+              <th>Frequência</th>
+              <th>Próxima cobrança</th>
+              <th>Ações</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+          </tbody>
+        </table>
+        <button class="btn btn-primary mt-2" onclick="App.abrirAssinatura()">
+          <i class="bi bi-plus-lg me-1"></i>Nova assinatura
+        </button>
+      </div>
+    `;
+  }
+
+  function abrirAssinatura(id) {
+    const a = id ? getAssinatura(id) : null;
+    if (id && !a) return;
+
+    const devedoresOptions = db.devedores
+      .map(d => `<option value="${d.id}"${a && d.id === a.devedor_id ? ' selected' : ''}>${esc(d.nome)}</option>`)
+      .join('');
+    const frequenciasOptions = Object.keys(FREQUENCIAS)
+      .map(f => `<option value="${f}"${(a ? a.frequencia : 'mensal') === f ? ' selected' : ''}>${FREQUENCIAS[f].label}</option>`)
+      .join('');
+
+    const body = `
+      <form id="formAssinatura">
+        <div class="form-group">
+          <label for="assDevedor">Devedor *</label>
+          <select id="assDevedor" class="form-select" required>
+            <option value="">Selecione</option>
+            ${devedoresOptions}
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="assNome">Assinatura *</label>
+          <input type="text" id="assNome" class="form-control" placeholder="Ex: Spotify Família" value="${a ? esc(a.nome) : ''}" required>
+        </div>
+        <div class="form-group">
+          <label for="assValor">Valor por cobrança (R$) *</label>
+          <input type="number" id="assValor" class="form-control" step="0.01" min="0.01" value="${a ? a.valor : ''}" required>
+        </div>
+        <div class="form-group">
+          <label for="assFrequencia">Frequência *</label>
+          <select id="assFrequencia" class="form-select">${frequenciasOptions}</select>
+        </div>
+        <div class="form-group">
+          <label for="assVencimento">Primeiro vencimento *</label>
+          <input type="date" id="assVencimento" class="form-control" value="${a ? a.primeiro_vencimento : todayStr()}" required>
+        </div>
+        <div class="form-check mb-2">
+          <input type="checkbox" id="assAtiva" class="form-check-input" ${!a || a.ativa ? 'checked' : ''}>
+          <label class="form-check-label" for="assAtiva">Ativa (gerar cobranças)</label>
+        </div>
+        <p class="text-muted small mb-0">
+          A cobrança é criada sozinha quando o app é aberto no dia do vencimento (ou depois): se ficou dias sem abrir,
+          as que venceram nesse meio-tempo aparecem juntas. Cada cobrança vira um empréstimo de 1 parcela, com pagamento
+          e lembrete iguais aos outros.
+        </p>
+      </form>
+    `;
+    showModal(a ? 'Editar assinatura' : 'Nova assinatura', body, [
+      { label: 'Salvar', class: 'btn-primary', onclick: `App.salvarAssinatura(${a ? a.id : 'null'})` },
+      { label: 'Cancelar', class: 'btn-outline', onclick: 'App.closeModal()' }
+    ]);
+  }
+
+  function salvarAssinatura(id) {
+    const devedorId = parseInt(document.getElementById('assDevedor').value, 10);
+    const nome = document.getElementById('assNome').value.trim();
+    const valor = parseFloat(document.getElementById('assValor').value);
+    const frequencia = document.getElementById('assFrequencia').value;
+    const primeiroVencimento = document.getElementById('assVencimento').value;
+    const ativa = document.getElementById('assAtiva').checked;
+
+    if (!devedorId) {
+      toast('Selecione o devedor.', 'danger');
+      return;
+    }
+    if (!nome) {
+      toast('Dê um nome à assinatura (ex: Spotify).', 'danger');
+      return;
+    }
+    if (!valor || valor <= 0) {
+      toast('Informe o valor da cobrança.', 'danger');
+      return;
+    }
+    if (!primeiroVencimento) {
+      toast('Informe o primeiro vencimento.', 'danger');
+      return;
+    }
+
+    if (id) {
+      const a = getAssinatura(id);
+      if (!a) return;
+      a.devedor_id = devedorId;
+      a.nome = nome;
+      a.valor = valor;
+      a.frequencia = frequencia;
+      a.primeiro_vencimento = primeiroVencimento;
+      a.ativa = ativa;
+      save();
+      closeModal();
+      toast('Assinatura atualizada!', 'success');
+    } else {
+      listaAssinaturas().push({
+        id: nextId('assinaturas'),
+        devedor_id: devedorId,
+        nome,
+        valor,
+        frequencia,
+        primeiro_vencimento: primeiroVencimento,
+        periodo_atual: 0,
+        ativa
+      });
+      save();
+      closeModal();
+      toast('Assinatura criada!', 'success');
+    }
+    navigateTo('emprestimos');
+  }
+
+  // Fura a regra do dia: cria a próxima cobrança agora (útil para lançar o
+  // mês antes do vencimento ou para conferir o fluxo).
+  function gerarCobrancaAssinaturaAgora(id) {
+    const a = getAssinatura(id);
+    if (!a) return;
+
+    let periodo = Number(a.periodo_atual) || 0;
+    let voltas = 0;
+    while (cobrancaGerada(a.id, periodo) && voltas++ < 120) periodo++;
+
+    const venc = criarCobrancaAssinatura(a, periodo);
+    a.periodo_atual = periodo + 1;
+    save();
+    toast(`Cobrança de ${fmtBRL(a.valor)} gerada para ${fmtDate(venc)}.`, 'success');
+    navigateTo('emprestimos');
+  }
+
+  function excluirAssinatura(id) {
+    const a = getAssinatura(id);
+    if (!a) return;
+
+    const geradas = db.emprestimos.filter(e => e.origem === 'assinatura' && e.assinatura_id === id).length;
+    if (!confirm(`Excluir a assinatura "${a.nome}"?\n\nAs ${geradas} cobrança(s) já geradas continuam como empréstimos (inclusive as pagas).`)) return;
+
+    db.assinaturas = listaAssinaturas().filter(x => x.id !== id);
+    save();
+    toast('Assinatura excluída.', 'success');
     navigateTo('emprestimos');
   }
 
@@ -1663,7 +2014,7 @@ const App = (() => {
   // "simples", então não dispara preflight e funciona também fora de servidor.
   async function telegramEnviarDocumento(cfg, json, dia) {
     // Nome curto de propósito: o chat do Telegram no celular corta nomes longos.
-    const nome = 'data_emp_bck.json';
+    const nome = nomeArquivoBackup(dia);
     const form = new FormData();
     form.append('chat_id', cfg.chatId);
     form.append('caption', `Backup de ${fmtDate(dia)} — ${db.devedores.length} devedor(es), ${db.emprestimos.length} empréstimo(s).`);
@@ -1711,7 +2062,7 @@ const App = (() => {
       const doc = (resultado && resultado.document) || {};
       const registro = {
         file_id: doc.file_id || '',
-        nome: doc.file_name || 'data_emp_bck.json',
+        nome: doc.file_name || nomeArquivoBackup(hoje),
         ts: Date.now(),
         tamanho: doc.file_size || json.length,
         devedores: db.devedores.length,
@@ -2049,7 +2400,7 @@ const App = (() => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'data_emp_bck.json';
+    a.download = nomeArquivoBackup(todayStr());
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2186,6 +2537,10 @@ const App = (() => {
     abrirEditarEmprestimo,
     salvarEmprestimo,
     excluirEmprestimo,
+    abrirAssinatura,
+    salvarAssinatura,
+    excluirAssinatura,
+    gerarCobrancaAssinaturaAgora,
     abrirCobranca,
     abrirWhatsApp,
     abrirWhatsAppCobranca,
