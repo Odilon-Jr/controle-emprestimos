@@ -21,6 +21,9 @@ const App = (() => {
   // Backup automático no Telegram: 1 arquivo por dia, e só quando algo mudou.
   const AUTO_KEY = 'emprestimos_backup_auto';
   const AUTO_MAX_ARQUIVOS = 5;
+  // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
+  // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
+  const APP_VERSAO = 'v11';
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
@@ -1765,7 +1768,7 @@ const App = (() => {
     const arquivosAuto = lerEstadoAuto().arquivos || [];
 
     el.innerHTML = `
-      <h2 class="mb-3">Backup</h2>
+      <h2 class="mb-3">Backup <span class="small text-muted" style="font-size:.7em;">versão ${APP_VERSAO}</span></h2>
       <div class="table-container mb-3">
         <h4 class="mb-3"><i class="bi bi-phone me-2"></i>App no celular</h4>
         <p class="mb-3">${textoInstalacao()}</p>
@@ -1850,6 +1853,9 @@ const App = (() => {
           <button class="btn btn-outline" onclick="App.detectarChatId()">
             <i class="bi bi-search me-1"></i>Detectar chat ID
           </button>
+          <button class="btn btn-primary" onclick="App.enviarBackupAutoAgora()">
+            <i class="bi bi-file-earmark-arrow-up me-1"></i>Enviar backup agora
+          </button>
           <button class="btn btn-outline" onclick="App.enviarTesteTelegram()">
             <i class="bi bi-send me-1"></i>Enviar teste
           </button>
@@ -1865,6 +1871,7 @@ const App = (() => {
         <p class="mb-2">
           Uma vez por dia, quando algo muda, o app manda o backup em arquivo (<code>.json</code>) para o seu chat
           com o bot — fora deste navegador. Se os dados do site forem apagados, os arquivos continuam no chat.
+          O botão "Enviar backup agora" também está no card do Telegram, acima.
         </p>
         <p class="mb-3" id="autoStatusTexto">${textoStatusAuto()}</p>
         <div class="mb-3">
