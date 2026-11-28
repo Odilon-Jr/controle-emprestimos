@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v16';
+  const APP_VERSAO = 'v17';
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
@@ -972,6 +972,9 @@ const App = (() => {
                     <i class="bi bi-chat-dots-fill me-1"></i>Lembrete
                   </button>
                 ` : `
+                  <button class="btn btn-sm btn-outline" onclick="App.abrirRecibo(${e.id}, ${p.numero})" title="Recibo do pagamento">
+                    <i class="bi bi-receipt me-1"></i>Recibo
+                  </button>
                   <button class="btn btn-sm btn-outline" onclick="App.desfazerPagamento(${e.id}, ${p.numero})" title="Desfazer pagamento">
                     <i class="bi bi-arrow-counterclockwise me-1"></i>Desfazer
                   </button>
@@ -1850,6 +1853,88 @@ const App = (() => {
     abrirWhatsApp(getCobrancasMensagem(p, emprestimoId).whats, numero);
   }
 
+  // Recibo do pagamento: texto pronto para mandar ao devedor, que evita o
+  // desgaste do "eu já paguei". Derivado do banco na hora, nunca guardado:
+  // reabrir meses depois mostra o saldo atual, não um valor velho.
+  function getReciboMensagem(emprestimoId, parcelaNumero) {
+    const e = getEmprestimo(emprestimoId);
+    if (!e) return '';
+
+    const p = (e.parcelas || []).find(p => p.numero === parcelaNumero);
+    if (!p || !p.pago) return '';
+
+    const devedor = getDevedor(e.devedor_id);
+    const nome = devedor ? devedor.nome : '';
+    // fmtBRL usa espaço não separável (NBSP) depois do "R$": normalizar para
+    // o texto colado no WhatsApp não sair com espaço estranho.
+    const valor = fmtBRL(p.amount).replace(/\u00a0/g, ' ');
+    const dataPagto = fmtDate(p.paid_date || todayStr());
+    const descricao = e.descricao || 'empréstimo';
+    const aberto = (e.parcelas || []).filter(x => !x.pago).reduce((s, x) => s + (x.amount || 0), 0);
+    const saldo = aberto > 0
+      ? `Saldo devedor: ${fmtBRL(aberto).replace(/\u00a0/g, ' ')}.`
+      : 'Empréstimo quitado — nada mais a receber.';
+
+    return `Oi ${nome}, pagamento recebido!\n\n` +
+      `Recebi ${valor} em ${dataPagto}, referente à ${p.numero}ª parcela de ${descricao}.\n` +
+      `${saldo}`;
+  }
+
+  function abrirRecibo(emprestimoId, parcelaNumero) {
+    const recibo = getReciboMensagem(emprestimoId, parcelaNumero);
+    if (!recibo) {
+      toast('Só dá para gerar recibo de uma parcela já paga.', 'warning');
+      return;
+    }
+
+    // O texto vai no campo (e os botões leem o campo por id), nunca dentro do
+    // onclick: quebra de linha ou aspas no nome/descrição mataria o botão.
+    const body = `
+      <p class="small text-muted mb-2">Mande como comprovante do que já foi pago.</p>
+      <textarea id="reciboTexto" class="form-control" rows="5" readonly>${esc(recibo)}</textarea>
+      <div class="d-flex gap-2 flex-wrap mt-3">
+        <button class="btn btn-primary" onclick="App.abrirWhatsAppRecibo(${emprestimoId}, ${parcelaNumero})">
+          <i class="bi bi-whatsapp me-1"></i>Abrir WhatsApp
+        </button>
+        <button class="btn btn-outline" onclick="App.copiarTexto('reciboTexto')">
+          <i class="bi bi-clipboard me-1"></i>Copiar
+        </button>
+      </div>
+    `;
+    showModal('Recibo do pagamento', body, [
+      { label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' }
+    ]);
+  }
+
+  function abrirWhatsAppRecibo(emprestimoId, parcelaNumero) {
+    const recibo = getReciboMensagem(emprestimoId, parcelaNumero);
+    if (!recibo) return;
+
+    const e = getEmprestimo(emprestimoId);
+    const devedor = e ? getDevedor(e.devedor_id) : null;
+    abrirWhatsApp(recibo, devedor && (devedor.whatsapp || devedor.telefone));
+  }
+
+  // Mostrar um modal em cima do outro deixa o backdrop preso no Bootstrap:
+  // espera o modal atual (cobrança/empréstimo) fechar antes de abrir o recibo.
+  function abrirReciboDepoisDoModal(emprestimoId, parcelaNumero) {
+    const modalEl = document.getElementById('appModal');
+    if (!modalEl || !modalEl.classList.contains('show')) {
+      abrirRecibo(emprestimoId, parcelaNumero);
+      return;
+    }
+
+    let feito = false;
+    const abrir = () => {
+      if (feito) return;
+      feito = true;
+      modalEl.removeEventListener('hidden.bs.modal', abrir);
+      abrirRecibo(emprestimoId, parcelaNumero);
+    };
+    modalEl.addEventListener('hidden.bs.modal', abrir);
+    setTimeout(abrir, 600); // rede de segurança se o evento não vier
+  }
+
   // Abre o WhatsApp (o seu, logado neste navegador) na conversa do devedor
   // com a mensagem já escrita. Sem número, abre o seletor de contato do WhatsApp.
   function abrirWhatsApp(mensagem, numero) {
@@ -2302,6 +2387,7 @@ const App = (() => {
     save();
     toast(geradas ? 'Pagamento registrado! A próxima cobrança da assinatura já foi lançada.' : 'Pagamento registrado!', 'success');
     renderizarPaginaAtual();
+    abrirReciboDepoisDoModal(emprestimoId, parcelaNumero);
   }
 
   function desfazerPagamento(emprestimoId, parcelaNumero) {
@@ -2671,6 +2757,9 @@ const App = (() => {
     normalizarTelefone,
     abrirEmail,
     abrirEmailCobranca,
+    abrirRecibo,
+    abrirWhatsAppRecibo,
+    getReciboMensagem,
     copiarTexto,
     desfazerPagamento,
     salvarTelegram,
