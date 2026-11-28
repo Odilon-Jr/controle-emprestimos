@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v17';
+  const APP_VERSAO = 'v20';
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
@@ -98,12 +98,66 @@ const App = (() => {
     if (!Array.isArray(data.emprestimos)) data.emprestimos = [];
     // Backups antigos não têm assinaturas: a lista nasce vazia sem migração.
     if (!Array.isArray(data.assinaturas)) data.assinaturas = [];
+    // Histórico de eventos: backup antigo abre com a linha do tempo vazia.
+    if (!Array.isArray(data.eventos)) data.eventos = [];
 
     const maiorId = lista => lista.reduce((maior, item) => Math.max(maior, Number(item && item.id) || 0), 0);
     data._seq.devedores = Math.max(Number(data._seq.devedores) || 0, maiorId(data.devedores));
     data._seq.emprestimos = Math.max(Number(data._seq.emprestimos) || 0, maiorId(data.emprestimos));
     data._seq.assinaturas = Math.max(Number(data._seq.assinaturas) || 0, maiorId(data.assinaturas));
     return data;
+  }
+
+  // ============================================================
+  // Histórico de eventos (linha do tempo)
+  // ============================================================
+  // Diferente das "versões anteriores" (que guardam o banco inteiro, 8 estados),
+  // aqui fica um registro append-only do que aconteceu — é o que responde
+  // "quando ele pagou a 3ª parcela?" e a base para relatórios e fluxo de caixa.
+  const EVENTOS_MAX = 2000;
+
+  const TIPOS_EVENTO = {
+    devedor_criado: 'Devedor criado',
+    devedor_editado: 'Devedor editado',
+    devedor_excluido: 'Devedor excluído',
+    emprestimo_criado: 'Empréstimo criado',
+    emprestimo_editado: 'Empréstimo editado',
+    emprestimo_excluido: 'Empréstimo excluído',
+    pagamento: 'Pagamento',
+    pagamento_parcial: 'Pagamento parcial',
+    pagamento_desfeito: 'Pagamento desfeito',
+    assinatura_criada: 'Assinatura criada',
+    assinatura_editada: 'Assinatura editada',
+    assinatura_excluida: 'Assinatura excluída',
+    cobranca_gerada: 'Cobrança gerada',
+    backup_restaurado: 'Backup restaurado'
+  };
+
+  function rotuloEvento(tipo) {
+    return TIPOS_EVENTO[tipo] || tipo;
+  }
+
+  function registrarEvento(tipo, info = {}) {
+    if (!db) return;
+    if (!Array.isArray(db.eventos)) db.eventos = [];
+    db.eventos.push({
+      ts: Date.now(),
+      tipo,
+      devedor_id: info.devedor_id === undefined ? null : info.devedor_id,
+      emprestimo_id: info.emprestimo_id === undefined ? null : info.emprestimo_id,
+      detalhe: info.detalhe || ''
+    });
+    // Teto: o histórico não pode crescer para sempre no localStorage.
+    if (db.eventos.length > EVENTOS_MAX) db.eventos = db.eventos.slice(-EVENTOS_MAX);
+  }
+
+  // Dias de calendário entre o vencimento e hoje (0 = não atrasado).
+  function diasDeAtraso(due) {
+    const hoje = todayStr();
+    if (!due || due >= hoje) return 0;
+    const [a1, m1, d1] = due.split('-').map(Number);
+    const [a2, m2, d2] = hoje.split('-').map(Number);
+    return Math.max(0, Math.round((new Date(a2, m2 - 1, d2) - new Date(a1, m1 - 1, d1)) / 86400000));
   }
 
   function save() {
@@ -181,6 +235,7 @@ const App = (() => {
     if (!confirm(`Restaurar a versão de ${fmtDataHora(ts)}?\n\nOs dados atuais serão substituídos e ficam guardados como versão anterior.`)) return;
 
     db = dados;
+    registrarEvento('backup_restaurado', { detalhe: `Versão automática de ${fmtDataHora(ts)}` });
     save();
     toast('Versão restaurada.', 'success');
     navigateTo('dashboard');
@@ -291,8 +346,46 @@ const App = (() => {
     return db.emprestimos.find(e => e.id === id);
   }
 
+  // ------------------------------------------------------------
+  // Pagamento parcial: cada parcela guarda a lista de recebimentos
+  // ({ts, centavos}) e `pago`/`paid_date` passam a ser derivados dela.
+  // Backup antigo (parcela com pago:true e sem `pagamentos`) continua valendo
+  // como pagamento integral — por isso não há migração em normalizarDb.
+  // ------------------------------------------------------------
+  function recebidoCentavos(p) {
+    if (!p) return 0;
+    if (Array.isArray(p.pagamentos) && p.pagamentos.length) {
+      return p.pagamentos.reduce((s, x) => s + (Number(x && x.centavos) || 0), 0);
+    }
+    return p.pago ? Math.round((Number(p.amount) || 0) * 100) : 0;
+  }
+
+  function faltaCentavos(p) {
+    const total = Math.round((Number(p && p.amount) || 0) * 100);
+    return Math.max(0, total - recebidoCentavos(p));
+  }
+
+  function parcelaQuitada(p) {
+    return faltaCentavos(p) === 0;
+  }
+
+  // Recalcula os campos derivados. Chamar sempre depois de mexer em pagamentos.
+  function sincronizarParcela(p) {
+    const lista = Array.isArray(p.pagamentos) ? p.pagamentos : [];
+    const ultimo = lista[lista.length - 1];
+    p.pago = parcelaQuitada(p) && recebidoCentavos(p) > 0;
+    p.paid_date = p.pago
+      ? (ultimo ? isoDeTs(ultimo.ts) : (p.paid_date || todayStr()))
+      : null;
+  }
+
+  function isoDeTs(ts) {
+    const d = new Date(Number(ts) || Date.now());
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
   function getParcelasAbertas(emprestimo) {
-    return (emprestimo.parcelas || []).filter(p => !p.pago);
+    return (emprestimo.parcelas || []).filter(p => !parcelaQuitada(p));
   }
 
   function getVencimentoEmTexto(parcela) {
@@ -305,9 +398,9 @@ const App = (() => {
   function getStatusEmprestimo(emprestimo) {
     const parcelas = emprestimo.parcelas || [];
     if (!parcelas.length) return 'Sem parcelas';
-    const todasPagas = parcelas.every(p => p.pago);
+    const todasPagas = parcelas.every(parcelaQuitada);
     if (todasPagas) return 'Quitado';
-    const temVencida = parcelas.some(p => !p.pago && p.due_date < todayStr());
+    const temVencida = parcelas.some(p => !parcelaQuitada(p) && p.due_date < todayStr());
     if (temVencida) return 'Atrasado';
     return 'Em aberto';
   }
@@ -319,7 +412,7 @@ const App = (() => {
     emprestimos.forEach(e => {
       emprestado += e.total || 0;
       (e.parcelas || []).forEach(p => {
-        if (p.pago) recebido += (p.amount || 0);
+        recebido += recebidoCentavos(p) / 100;
       });
     });
     return { emprestado, recebido, aberto: emprestado - recebido };
@@ -330,7 +423,9 @@ const App = (() => {
     const emprestimo = getEmprestimo(emprestimoId);
     const devedor = emprestimo ? getDevedor(emprestimo.devedor_id) : null;    // fmtBRL usa espaço não separável (NBSP) depois do "R$"; normalizar evita
     // coisas como "Parcela de R$ R$ 100,00" no texto enviado.
-    const descricao = `Parcela de ${fmtBRL(parcela.amount).replace(/\u00a0/g, ' ')}`;
+    // Parcela com pagamento parcial cobra o que ainda falta, não o valor cheio.
+    const falta = faltaCentavos(parcela) / 100;
+    const descricao = `Parcela de ${fmtBRL(falta || parcela.amount).replace(/\u00a0/g, ' ')}`;
     const data = getVencimentoEmTexto(parcela);
     return {
       whats: `Oi ${devedor ? devedor.nome : ''}, tudo bem? Lembrete: ${descricao}, vencimento ${data}. Pode pagar quando quiser. Obrigado!`,
@@ -365,6 +460,7 @@ const App = (() => {
       case 'devedores': renderDevedores(); break;
       case 'emprestimos': renderEmprestimos(); break;
       case 'cobrancas': renderCobrancas(); break;
+      case 'historico': renderHistorico(); break;
       case 'backup': renderBackup(); break;
     }
   }
@@ -378,20 +474,20 @@ const App = (() => {
     if (!el) return;
 
     const totalEmprestado = db.emprestimos.reduce((s, e) => s + (e.total || 0), 0);
-    const totalRecebido = db.emprestimos.reduce((s, e) => s + (e.parcelas || []).filter(p => p.pago).reduce((a, p) => a + (p.amount || 0), 0), 0);
+    const totalRecebido = db.emprestimos.reduce((s, e) => s + (e.parcelas || []).reduce((a, p) => a + recebidoCentavos(p) / 100, 0), 0);
     const totalAberto = totalEmprestado - totalRecebido;
 
     const vencidas = db.emprestimos.reduce((s, e) => {
-      return s + (e.parcelas || []).filter(p => !p.pago && (p.due_date < todayStr())).length;
+      return s + (e.parcelas || []).filter(p => !parcelaQuitada(p) && (p.due_date < todayStr())).length;
     }, 0);
 
     const proximosVencimentos = db.emprestimos.reduce((s, e) => {
-      return s + (e.parcelas || []).filter(p => !p.pago && p.due_date === todayStr()).length;
+      return s + (e.parcelas || []).filter(p => !parcelaQuitada(p) && p.due_date === todayStr()).length;
     }, 0);
 
     const vencimentoSemana = db.emprestimos.reduce((s, e) => {
       const semanaLimite = dateStrPlusDays(7);
-      return s + (e.parcelas || []).filter(p => !p.pago && p.due_date >= todayStr() && p.due_date <= semanaLimite).length;
+      return s + (e.parcelas || []).filter(p => !parcelaQuitada(p) && p.due_date >= todayStr() && p.due_date <= semanaLimite).length;
     }, 0);
 
     const diasBackup = diasDesdeBackup();
@@ -471,6 +567,7 @@ const App = (() => {
           </div>
         </div>
       </div>
+      ${ultimosEventosHtml()}
       <div class="mt-4">
         <h4 class="mb-3">Vencimentos em aberto</h4>
         <div class="table-container">
@@ -497,7 +594,7 @@ const App = (() => {
                     <td>${devedor ? esc(devedor.nome) : '—'}</td>
                     <td>${emprestimo ? esc(emprestimo.descricao) : '—'}</td>
                     <td>${p.numero}ª</td>
-                    <td class="text-success">${fmtBRL(p.amount)}</td>
+                    <td class="text-success">${fmtBRL(p.falta)}${p.recebido > 0 ? `<br><span class="badge badge-avencer">Parcial ${fmtBRL(p.recebido)} de ${fmtBRL(p.amount)}</span>` : ''}</td>
                     <td>${getVencimentoEmTexto(p)}</td>
                     <td><span class="badge ${statusClass}">${statusText}</span></td>
                     <td>
@@ -524,12 +621,14 @@ const App = (() => {
     const result = [];
     db.emprestimos.forEach(e => {
       (e.parcelas || []).forEach(p => {
-        if (!p.pago) {
+        if (!parcelaQuitada(p)) {
           result.push({
             emprestimo_id: e.id,
             devedor_id: e.devedor_id,
             numero: p.numero,
             amount: p.amount,
+            recebido: recebidoCentavos(p) / 100,
+            falta: faltaCentavos(p) / 100,
             due_date: p.due_date,
             sortKey: p.due_date
           });
@@ -759,14 +858,17 @@ const App = (() => {
         d.whatsapp = whatsapp;
         d.email = email;
       }
+      registrarEvento('devedor_editado', { devedor_id: id, detalhe: nome });
     } else {
+      const novoId = nextId('devedores');
       db.devedores.push({
-        id: nextId('devedores'),
+        id: novoId,
         nome,
         telefone,
         whatsapp,
         email
       });
+      registrarEvento('devedor_criado', { devedor_id: novoId, detalhe: nome });
     }
 
     save();
@@ -782,6 +884,7 @@ const App = (() => {
     if (!confirm(`Excluir o devedor "${d.nome}"?\n\nIsso não apaga os empréstimos associados.`)) return;
 
     db.devedores = db.devedores.filter(x => x.id !== id);
+    registrarEvento('devedor_excluido', { devedor_id: id, detalhe: d.nome });
     save();
     toast('Devedor excluído.', 'success');
     navigateTo('devedores');
@@ -935,15 +1038,15 @@ const App = (() => {
     if (!e) return;
 
     const devedor = getDevedor(e.devedor_id);
-    const parcelasPagas = (e.parcelas || []).filter(p => p.pago);
-    const parcelasAbertas = (e.parcelas || []).filter(p => !p.pago);
+    const parcelasPagas = (e.parcelas || []).filter(parcelaQuitada);
+    const parcelasAbertas = (e.parcelas || []).filter(p => !parcelaQuitada(p));
 
     const body = `
       <p><strong>Devedor:</strong> ${devedor ? esc(devedor.nome) : '—'}</p>
       <p><strong>Descrição:</strong> ${esc(e.descricao || '—')}</p>
       <p><strong>Data:</strong> ${fmtDate(e.data)}</p>
       <p><strong>Total:</strong> ${fmtBRL(e.total)}</p>
-      <h5 class="mt-4">Parcela paga: ${parcelasPagas.length} / ${parcelasPagas.length + parcelasAbertas.length}</h5>
+      <h5 class="mt-4">Parcelas quitadas: ${parcelasPagas.length} / ${parcelasPagas.length + parcelasAbertas.length}</h5>
       <table class="table mt-2">
         <thead>
           <tr>
@@ -959,26 +1062,27 @@ const App = (() => {
           ${(e.parcelas || []).map(p => `
             <tr>
               <td>${p.numero}ª</td>
-              <td>${fmtBRL(p.amount)}</td>
+              <td>${fmtBRL(p.amount)}${recebidoCentavos(p) > 0 && !parcelaQuitada(p) ? `<br><span class="badge badge-avencer">${fmtBRL(recebidoCentavos(p) / 100)} de ${fmtBRL(p.amount)}</span>` : ''}</td>
               <td>${getVencimentoEmTexto(p)}</td>
-              <td>${p.pago ? '<span class="badge badge-pago">Sim</span>' : '<span class="badge badge-pendente">Não</span>'}</td>
-              <td>${p.pago ? fmtDate(p.paid_date) : '—'}</td>
+              <td>${parcelaQuitada(p) ? '<span class="badge badge-pago">Sim</span>' : (recebidoCentavos(p) > 0 ? '<span class="badge badge-avencer">Parcial</span>' : '<span class="badge badge-pendente">Não</span>')}</td>
+              <td>${parcelaQuitada(p) ? fmtDate(p.paid_date) : '—'}</td>
               <td>
-                ${!p.pago ? `
+                ${!parcelaQuitada(p) ? `
                   <button class="btn btn-sm btn-outline" onclick="App.registrarPagamento(${e.id}, ${p.numero})" title="Registrar pagamento">
-                    <i class="bi bi-check-lg me-1"></i>Pago
+                    <i class="bi bi-check-lg me-1"></i>Receber
                   </button>
                   <button class="btn btn-sm btn-outline" onclick="App.abrirCobranca(${e.id}, ${p.numero})" title="Lembrete">
                     <i class="bi bi-chat-dots-fill me-1"></i>Lembrete
                   </button>
-                ` : `
+                ` : ''}
+                ${recebidoCentavos(p) > 0 ? `
                   <button class="btn btn-sm btn-outline" onclick="App.abrirRecibo(${e.id}, ${p.numero})" title="Recibo do pagamento">
                     <i class="bi bi-receipt me-1"></i>Recibo
                   </button>
                   <button class="btn btn-sm btn-outline" onclick="App.desfazerPagamento(${e.id}, ${p.numero})" title="Desfazer pagamento">
-                    <i class="bi bi-arrow-counterclockwise me-1"></i>Desfazer
+                    <i class="bi bi-arrow-counterclockwise me-1"></i>${Array.isArray(p.pagamentos) && p.pagamentos.length > 1 ? 'Desfazer último' : 'Desfazer'}
                   </button>
-                `}
+                ` : ''}
               </td>
             </tr>
           `).join('')}
@@ -999,7 +1103,7 @@ const App = (() => {
     const parcelas = e.parcelas || [];
     // Com parcela já paga, valor/data/quantidade ficam travados: recalcular
     // apagaria o histórico de pagamento (e o valor recebido).
-    const temPagas = parcelas.some(p => p.pago);
+    const temPagas = parcelas.some(p => recebidoCentavos(p) > 0);
     const travado = temPagas ? 'disabled' : '';
     const devedoresOptions = db.devedores
       .map(d => `<option value="${d.id}"${d.id === e.devedor_id ? ' selected' : ''}>${esc(d.nome)}</option>`)
@@ -1074,6 +1178,7 @@ const App = (() => {
         e.parcelas = montarParcelas(total, data, parcelasCount);
       }
 
+      registrarEvento('emprestimo_editado', { devedor_id: devedorId, emprestimo_id: e.id, detalhe: `${descricao || '—'} — ${fmtBRL(e.total)}` });
       save();
       closeModal();
       toast('Empréstimo atualizado!', 'success');
@@ -1090,14 +1195,16 @@ const App = (() => {
       return;
     }
 
+    const novoEmprestimo = nextId('emprestimos');
     db.emprestimos.push({
-      id: nextId('emprestimos'),
+      id: novoEmprestimo,
       devedor_id: devedorId,
       descricao,
       total,
       data,
       parcelas: montarParcelas(total, data, parcelasCount)
     });
+    registrarEvento('emprestimo_criado', { devedor_id: devedorId, emprestimo_id: novoEmprestimo, detalhe: `${descricao || '—'} — ${fmtBRL(total)} em ${parcelasCount}x` });
 
     save();
     closeModal();
@@ -1114,7 +1221,8 @@ const App = (() => {
         amount: valores[i - 1],
         due_date: addMonthsToDate(data, i - 1),
         pago: false,
-        paid_date: null
+        paid_date: null,
+        pagamentos: []
       });
     }
     return parcelas;
@@ -1160,10 +1268,11 @@ const App = (() => {
     }
 
     const totalParcelas = (e.parcelas || []).length;
-    const pagas = (e.parcelas || []).filter(p => p.pago).length;
-    if (!confirm(`Excluir o empréstimo "${e.descricao || '—'}" (${totalParcelas} parcela(s), ${pagas} paga(s))?\n\nAs parcelas em aberto somem junto.`)) return;
+    const pagas = (e.parcelas || []).filter(p => recebidoCentavos(p) > 0).length;
+    if (!confirm(`Excluir o empréstimo "${e.descricao || '—'}" (${totalParcelas} parcela(s), ${pagas} com pagamento)?\n\nAs parcelas em aberto somem junto.`)) return;
 
     db.emprestimos = db.emprestimos.filter(x => x.id !== id);
+    registrarEvento('emprestimo_excluido', { devedor_id: e.devedor_id, emprestimo_id: id, detalhe: `${e.descricao || '—'} — ${fmtBRL(e.total)}` });
     save();
     closeModal();
     toast('Empréstimo excluído.', 'success');
@@ -1188,6 +1297,7 @@ const App = (() => {
     }
 
     db.emprestimos = db.emprestimos.filter(x => x.id !== id);
+    registrarEvento('emprestimo_excluido', { devedor_id: e.devedor_id, emprestimo_id: id, detalhe: `${e.descricao || '—'} (cobrança de assinatura)` });
     save();
     closeModal();
 
@@ -1260,8 +1370,10 @@ const App = (() => {
   }
 
   function cobrancasAbertasAssinatura(assinaturaId) {
+    // Parcela com pagamento parcial ainda está em aberto: a próxima cobrança só
+    // entra quando a atual for quitada.
     return db.emprestimos.filter(e => e.origem === 'assinatura' && e.assinatura_id === assinaturaId &&
-      (e.parcelas || []).some(p => !p.pago));
+      (e.parcelas || []).some(p => !parcelaQuitada(p)));
   }
 
   // Primeiro período que ainda não tem cobrança (pulando os excluídos de vez).
@@ -1303,7 +1415,7 @@ const App = (() => {
   // em aberto, a próxima que a assinatura vai lançar.
   function proximaCobrancaAssinatura(a) {
     const abertas = cobrancasAbertasAssinatura(a.id)
-      .map(e => (e.parcelas || []).find(p => !p.pago))
+      .map(e => (e.parcelas || []).find(p => !parcelaQuitada(p)))
       .filter(Boolean)
       .map(p => p.due_date)
       .sort();
@@ -1319,7 +1431,7 @@ const App = (() => {
       descricao: a.nome,
       total: a.valor,
       data: venc,
-      parcelas: [{ numero: 1, amount: a.valor, due_date: venc, pago: false, paid_date: null }],
+      parcelas: [{ numero: 1, amount: a.valor, due_date: venc, pago: false, paid_date: null, pagamentos: [] }],
       origem: 'assinatura',
       assinatura_id: a.id,
       periodo
@@ -1337,6 +1449,12 @@ const App = (() => {
       pendentes.forEach(item => {
         criarCobrancaAssinatura(a, item.periodo);
         criadas++;
+        const nova = cobrancaGerada(a.id, item.periodo);
+        registrarEvento('cobranca_gerada', {
+          devedor_id: a.devedor_id,
+          emprestimo_id: nova ? nova.id : null,
+          detalhe: `${a.nome} — ${periodoEmTexto(item.venc)} — ${fmtBRL(a.valor)}`
+        });
       });
       // Campo antigo: mantido só para dados/backups antigos continuarem legíveis.
       a.periodo_atual = proximoPeriodoAssinatura(a);
@@ -1542,6 +1660,7 @@ const App = (() => {
       a.frequencia = frequencia;
       a.primeiro_vencimento = primeiroVencimento;
       a.ativa = ativa;
+      registrarEvento('assinatura_editada', { devedor_id: devedorId, detalhe: `${nome} — ${fmtBRL(valor)} — ${freqInfo(frequencia).label}` });
       save();
       closeModal();
     } else {
@@ -1555,6 +1674,7 @@ const App = (() => {
         periodo_atual: 0,
         ativa
       });
+      registrarEvento('assinatura_criada', { devedor_id: devedorId, detalhe: `${nome} — ${fmtBRL(valor)} — ${freqInfo(frequencia).label}` });
       save();
       closeModal();
     }
@@ -1587,6 +1707,7 @@ const App = (() => {
     if (!confirm(`Excluir a assinatura "${a.nome}"?\n\nAs ${geradas} cobrança(s) já geradas continuam como empréstimos (inclusive as pagas).`)) return;
 
     db.assinaturas = listaAssinaturas().filter(x => x.id !== id);
+    registrarEvento('assinatura_excluida', { devedor_id: a.devedor_id, detalhe: a.nome });
     save();
     toast('Assinatura excluída.', 'success');
     navigateTo('emprestimos');
@@ -1603,12 +1724,15 @@ const App = (() => {
     const todasParcelasAbertas = [];
     db.emprestimos.forEach(e => {
       (e.parcelas || []).forEach(p => {
-        if (!p.pago) {
+        if (!parcelaQuitada(p)) {
           todasParcelasAbertas.push({
             emprestimo_id: e.id,
             devedor_id: e.devedor_id,
             numero: p.numero,
-            amount: p.amount,
+            amount: faltaCentavos(p) / 100,
+            valorOriginal: p.amount,
+            recebido: recebidoCentavos(p) / 100,
+            parcial: recebidoCentavos(p) > 0,
             due_date: p.due_date
           });
         }
@@ -1653,6 +1777,11 @@ const App = (() => {
 
     el.innerHTML = `
       <h2 class="mb-3">Cobranças</h2>
+      <div class="d-flex justify-content-end mb-3">
+        <button class="btn btn-outline" onclick="App.enviarCobrancaAtrasados()">
+          <i class="bi bi-telegram me-1"></i>Cobrar atrasados no Telegram
+        </button>
+      </div>
       <div class="row g-3 mb-4">
         <div class="col-md-4">
           <div class="stat-card stat-danger">
@@ -1696,7 +1825,7 @@ const App = (() => {
                   <td>${devedor ? esc(devedor.nome) : '—'}</td>
                   <td>${emprestimo ? esc(emprestimo.descricao) : '—'}</td>
                   <td>${p.numero}ª</td>
-                  <td class="text-danger">${fmtBRL(p.amount)}</td>
+                  <td class="text-danger">${fmtBRL(p.amount)}${p.parcial ? `<br><span class="badge badge-avencer">Parcial ${fmtBRL(p.recebido)} de ${fmtBRL(p.valorOriginal)}</span>` : ''}</td>
                   <td>${getVencimentoEmTexto(p)}</td>
                   <td><span class="badge badge-atrasado">Atrasado</span></td>
                   <td>
@@ -1739,7 +1868,7 @@ const App = (() => {
                   <td>${devedor ? esc(devedor.nome) : '—'}</td>
                   <td>${emprestimo ? esc(emprestimo.descricao) : '—'}</td>
                   <td>${p.numero}ª</td>
-                  <td class="text-success">${fmtBRL(p.amount)}</td>
+                  <td class="text-success">${fmtBRL(p.amount)}${p.parcial ? `<br><span class="badge badge-avencer">Parcial ${fmtBRL(p.recebido)} de ${fmtBRL(p.valorOriginal)}</span>` : ''}</td>
                   <td>${getVencimentoEmTexto(p)}</td>
                   <td><span class="badge ${statusClass}">${statusText}</span></td>
                   <td>
@@ -1778,7 +1907,8 @@ const App = (() => {
         <strong>Descrição:</strong> ${esc(e.descricao || '—')}
       </div>
       <div class="mb-3">
-        <strong>Parcela ${p.numero}ª:</strong> ${fmtBRL(p.amount)} — Vencimento: ${getVencimentoEmTexto(p)}
+        <strong>Parcela ${p.numero}ª:</strong> ${fmtBRL(faltaCentavos(p) / 100)} — Vencimento: ${getVencimentoEmTexto(p)}
+        ${recebidoCentavos(p) > 0 ? `<div class="small text-warning">Pagamento parcial: já recebido ${fmtBRL(recebidoCentavos(p) / 100)} de ${fmtBRL(p.amount)}.</div>` : ''}
       </div>
       <h5 class="mt-4">Modelo de mensagem</h5>
       <div class="mb-2">
@@ -1861,29 +1991,38 @@ const App = (() => {
     if (!e) return '';
 
     const p = (e.parcelas || []).find(p => p.numero === parcelaNumero);
-    if (!p || !p.pago) return '';
+    if (!p || recebidoCentavos(p) <= 0) return '';
 
     const devedor = getDevedor(e.devedor_id);
     const nome = devedor ? devedor.nome : '';
+    // Valor do ÚLTIMO recebimento: numa parcela parcial é o abatimento que
+    // acabou de entrar, não a parcela inteira.
+    const lista = Array.isArray(p.pagamentos) ? p.pagamentos : [];
+    const ultimo = lista[lista.length - 1];
+    const valorCentavos = ultimo ? Number(ultimo.centavos) || 0 : recebidoCentavos(p);
     // fmtBRL usa espaço não separável (NBSP) depois do "R$": normalizar para
     // o texto colado no WhatsApp não sair com espaço estranho.
-    const valor = fmtBRL(p.amount).replace(/\u00a0/g, ' ');
-    const dataPagto = fmtDate(p.paid_date || todayStr());
+    const valor = fmtBRL(valorCentavos / 100).replace(/\u00a0/g, ' ');
+    const dataPagto = fmtDate(ultimo ? isoDeTs(ultimo.ts) : (p.paid_date || todayStr()));
     const descricao = e.descricao || 'empréstimo';
-    const aberto = (e.parcelas || []).filter(x => !x.pago).reduce((s, x) => s + (x.amount || 0), 0);
+    const falta = faltaCentavos(p) / 100;
+    const aberto = (e.parcelas || []).reduce((s, x) => s + faltaCentavos(x) / 100, 0);
+    const referencia = falta > 0
+      ? `referente a um abatimento da ${p.numero}ª parcela de ${descricao} (faltam ${fmtBRL(falta).replace(/\u00a0/g, ' ')} dessa parcela)`
+      : `referente à ${p.numero}ª parcela de ${descricao}`;
     const saldo = aberto > 0
       ? `Saldo devedor: ${fmtBRL(aberto).replace(/\u00a0/g, ' ')}.`
       : 'Empréstimo quitado — nada mais a receber.';
 
     return `Oi ${nome}, pagamento recebido!\n\n` +
-      `Recebi ${valor} em ${dataPagto}, referente à ${p.numero}ª parcela de ${descricao}.\n` +
+      `Recebi ${valor} em ${dataPagto}, ${referencia}.\n` +
       `${saldo}`;
   }
 
   function abrirRecibo(emprestimoId, parcelaNumero) {
     const recibo = getReciboMensagem(emprestimoId, parcelaNumero);
     if (!recibo) {
-      toast('Só dá para gerar recibo de uma parcela já paga.', 'warning');
+      toast('Só dá para gerar recibo de uma parcela que já recebeu algum valor.', 'warning');
       return;
     }
 
@@ -1917,10 +2056,12 @@ const App = (() => {
 
   // Mostrar um modal em cima do outro deixa o backdrop preso no Bootstrap:
   // espera o modal atual (cobrança/empréstimo) fechar antes de abrir o recibo.
-  function abrirReciboDepoisDoModal(emprestimoId, parcelaNumero) {
+  // Espera o modal aberto fechar antes de abrir outro: empilhar modais deixa o
+  // backdrop preso no Bootstrap.
+  function abrirDepoisDoModalAtual(fn) {
     const modalEl = document.getElementById('appModal');
     if (!modalEl || !modalEl.classList.contains('show')) {
-      abrirRecibo(emprestimoId, parcelaNumero);
+      fn();
       return;
     }
 
@@ -1929,10 +2070,14 @@ const App = (() => {
       if (feito) return;
       feito = true;
       modalEl.removeEventListener('hidden.bs.modal', abrir);
-      abrirRecibo(emprestimoId, parcelaNumero);
+      fn();
     };
     modalEl.addEventListener('hidden.bs.modal', abrir);
     setTimeout(abrir, 600); // rede de segurança se o evento não vier
+  }
+
+  function abrirReciboDepoisDoModal(emprestimoId, parcelaNumero) {
+    abrirDepoisDoModalAtual(() => abrirRecibo(emprestimoId, parcelaNumero));
   }
 
   // Abre o WhatsApp (o seu, logado neste navegador) na conversa do devedor
@@ -2337,6 +2482,7 @@ const App = (() => {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const texto = await resp.text();
       db = normalizarDb(JSON.parse(texto));
+      registrarEvento('backup_restaurado', { detalhe: 'Backup do Telegram' });
       save();
       toast('Backup do Telegram restaurado.', 'success');
       navigateTo('dashboard');
@@ -2373,20 +2519,101 @@ const App = (() => {
     const p = (e.parcelas || []).find(p => p.numero === parcelaNumero);
     if (!p) return;
 
-    if (p.pago) {
+    if (parcelaQuitada(p)) {
       toast('Esta parcela já está paga.', 'warning');
       return;
     }
 
-    p.pago = true;
-    p.paid_date = todayStr();
+    const devedor = getDevedor(e.devedor_id);
+    const falta = faltaCentavos(p) / 100;
+    const recebido = recebidoCentavos(p) / 100;
 
-    // Assinatura: não precisa esperar o vencimento — pagou esta, a próxima entra.
-    const geradas = e.origem === 'assinatura' ? gerarCobrancasAssinatura() : 0;
+    const body = `
+      <p><strong>Devedor:</strong> ${devedor ? esc(devedor.nome) : '—'}</p>
+      <p><strong>Parcela:</strong> ${p.numero}ª de ${esc(e.descricao || '—')} — ${fmtBRL(p.amount)} — vence ${getVencimentoEmTexto(p)}</p>
+      ${recebido > 0 ? `<p class="small text-warning mb-2">Já recebido: ${fmtBRL(recebido)}. Falta ${fmtBRL(falta)}.</p>` : ''}
+      <div class="form-group">
+        <label for="pagValor">Quanto chegou agora (R$) *</label>
+        <input type="number" id="pagValor" class="form-control" step="0.01" min="0.01" max="${falta.toFixed(2)}" value="${falta.toFixed(2)}" required>
+      </div>
+      <p class="text-muted small mb-0">
+        Pode receber parte agora (ex: R$ 50 de R$ 200): a parcela fica como parcial e o que falta continua
+        nas Cobranças. "Receber tudo" quita de uma vez.
+      </p>
+    `;
+
+    // Aberto de dentro da cobrança (outro modal): espera o atual fechar antes.
+    abrirDepoisDoModalAtual(() => showModal('Registrar pagamento', body, [
+      { label: 'Receber tudo', class: 'btn-outline', onclick: `App.salvarPagamento(${emprestimoId}, ${parcelaNumero}, null)` },
+      { label: 'Registrar', class: 'btn-success', onclick: `App.salvarPagamento(${emprestimoId}, ${parcelaNumero})` },
+      { label: 'Cancelar', class: 'btn-outline', onclick: 'App.closeModal()' }
+    ]));
+  }
+
+  // valorCentavos === null ("Receber tudo"): usa o que falta no momento do clique.
+  function salvarPagamento(emprestimoId, parcelaNumero, valorCentavos) {
+    const e = getEmprestimo(emprestimoId);
+    if (!e) return;
+
+    const p = (e.parcelas || []).find(p => p.numero === parcelaNumero);
+    if (!p) return;
+
+    const falta = faltaCentavos(p);
+    if (!falta) {
+      renderizarPaginaAtual();
+      toast('Esta parcela já está paga.', 'warning');
+      return;
+    }
+
+    let centavos;
+    if (valorCentavos === null) {
+      centavos = falta;
+    } else if (typeof valorCentavos === 'number' && isFinite(valorCentavos)) {
+      centavos = Math.round(valorCentavos);
+    } else {
+      const campo = document.getElementById('pagValor');
+      const valor = campo ? parseFloat(String(campo.value).replace(',', '.')) : NaN;
+      if (!valor || valor <= 0) {
+        toast('Informe um valor maior que zero.', 'danger');
+        return;
+      }
+      centavos = Math.round(valor * 100);
+    }
+
+    if (centavos <= 0) {
+      toast('Informe um valor maior que zero.', 'danger');
+      return;
+    }
+    if (centavos > falta) {
+      toast(`O valor passa do que falta nesta parcela (${fmtBRL(falta / 100)}).`, 'danger');
+      return;
+    }
+
+    if (!Array.isArray(p.pagamentos)) p.pagamentos = [];
+    p.pagamentos.push({ ts: Date.now(), centavos });
+    sincronizarParcela(p);
+
+    const quitou = parcelaQuitada(p);
+    const devedor = getDevedor(e.devedor_id);
+    registrarEvento(quitou ? 'pagamento' : 'pagamento_parcial', {
+      devedor_id: e.devedor_id,
+      emprestimo_id: e.id,
+      detalhe: `${devedor ? devedor.nome : '—'} — ${p.numero}ª parcela — ${fmtBRL(centavos / 100)} de ${fmtBRL(p.amount)}`
+        + (quitou ? '' : ` (faltam ${fmtBRL(faltaCentavos(p) / 100)})`)
+    });
+
+    // Assinatura: a próxima cobrança só entra quando a atual for quitada.
+    const geradas = (quitou && e.origem === 'assinatura') ? gerarCobrancasAssinatura() : 0;
 
     save();
-    toast(geradas ? 'Pagamento registrado! A próxima cobrança da assinatura já foi lançada.' : 'Pagamento registrado!', 'success');
     renderizarPaginaAtual();
+
+    if (!quitou) {
+      toast(`Pagamento parcial de ${fmtBRL(centavos / 100)} registrado. Faltam ${fmtBRL(faltaCentavos(p) / 100)}.`, 'success');
+      return;
+    }
+
+    toast(geradas ? 'Pagamento registrado! A próxima cobrança da assinatura já foi lançada.' : 'Pagamento registrado!', 'success');
     abrirReciboDepoisDoModal(emprestimoId, parcelaNumero);
   }
 
@@ -2395,16 +2622,188 @@ const App = (() => {
     if (!e) return;
 
     const p = (e.parcelas || []).find(p => p.numero === parcelaNumero);
-    if (!p || !p.pago) return;
+    if (!p) return;
 
-    if (!confirm(`Desfazer o pagamento da ${p.numero}ª parcela de ${fmtBRL(p.amount)}?`)) return;
+    const recebido = recebidoCentavos(p);
+    if (!recebido) {
+      toast('Esta parcela não tem pagamento registrado.', 'warning');
+      return;
+    }
 
+    const lista = Array.isArray(p.pagamentos) ? p.pagamentos : [];
+    const ultimo = lista[lista.length - 1];
+    const valor = ultimo ? Number(ultimo.centavos) || 0 : recebido;
+    const aviso = lista.length > 1
+      ? `Desfazer o último recebimento (${fmtBRL(valor / 100)}) da ${p.numero}ª parcela? Ela volta a ficar parcial.`
+      : `Desfazer o pagamento de ${fmtBRL(valor / 100)} da ${p.numero}ª parcela?`;
+    if (!confirm(aviso)) return;
+
+    if (lista.length) p.pagamentos.pop();
     p.pago = false;
     p.paid_date = null;
+    sincronizarParcela(p);
+
+    const devedor = getDevedor(e.devedor_id);
+    registrarEvento('pagamento_desfeito', {
+      devedor_id: e.devedor_id,
+      emprestimo_id: e.id,
+      detalhe: `${devedor ? devedor.nome : '—'} — ${p.numero}ª parcela — ${fmtBRL(valor / 100)} desfeito`
+    });
 
     save();
     toast('Pagamento desfeito.', 'warning');
     renderizarPaginaAtual();
+  }
+
+  // ============================================================
+  // Histórico
+  // ============================================================
+
+  function eventosOrdenados() {
+    const lista = Array.isArray(db.eventos) ? db.eventos.slice() : [];
+    return lista.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  }
+
+  function linhaEvento(ev) {
+    const devedor = ev.devedor_id ? getDevedor(ev.devedor_id) : null;
+    const neutro = ['pagamento_desfeito', 'devedor_excluido', 'emprestimo_excluido', 'assinatura_excluida'].includes(ev.tipo);
+    const classe = neutro ? 'badge-atrasado' : (ev.tipo === 'pagamento' ? 'badge-pago' : 'badge-avencer');
+    return `
+      <tr>
+        <td>${fmtDataHora(ev.ts)}</td>
+        <td><span class="badge ${classe}">${esc(rotuloEvento(ev.tipo))}</span></td>
+        <td>${devedor ? esc(devedor.nome) : '—'}</td>
+        <td>${esc(ev.detalhe || '—')}</td>
+      </tr>
+    `;
+  }
+
+  function eventosFiltrados() {
+    const campo = document.getElementById('filtroEvento');
+    const tipo = (document.getElementById('filtroEventoTipo') || {}).value || '';
+    const busca = (campo ? campo.value : '').toLowerCase().trim();
+    return eventosOrdenados().filter(ev => {
+      if (tipo && ev.tipo !== tipo) return false;
+      if (!busca) return true;
+      const devedor = ev.devedor_id ? getDevedor(ev.devedor_id) : null;
+      return `${ev.detalhe || ''} ${devedor ? devedor.nome : ''} ${rotuloEvento(ev.tipo)}`.toLowerCase().includes(busca);
+    });
+  }
+
+  function ultimosEventosHtml() {
+    const lista = eventosOrdenados().slice(0, 5);
+    if (!lista.length) {
+      return `
+        <div class="table-container mt-3">
+          <h4 class="mb-2"><i class="bi bi-clock-history me-2"></i>Últimos eventos</h4>
+          <p class="text-muted mb-0">Nada registrado ainda. Pagamentos, empréstimos e cobranças aparecem aqui conforme você usa o app.</p>
+        </div>
+      `;
+    }
+    return `
+      <div class="table-container mt-3">
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+          <h4 class="mb-0"><i class="bi bi-clock-history me-2"></i>Últimos eventos</h4>
+          <button class="btn btn-sm btn-outline" onclick="App.navigateTo('historico')">Ver histórico</button>
+        </div>
+        <table class="table">
+          <thead>
+            <tr><th>Quando</th><th>Evento</th><th>Devedor</th><th>Detalhe</th></tr>
+          </thead>
+          <tbody>${lista.map(linhaEvento).join('')}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderHistorico() {
+    const el = document.getElementById('page-historico');
+    if (!el) return;
+
+    // O render recria os campos: preserva texto, foco e cursor (igual à busca de devedores).
+    const campoAntes = el.querySelector('#filtroEvento');
+    const tinhaFoco = !!campoAntes && document.activeElement === campoAntes;
+    const cursor = campoAntes ? campoAntes.selectionStart : null;
+    const valorCampo = campoAntes ? campoAntes.value : '';
+    const tipoAntes = (el.querySelector('#filtroEventoTipo') || {}).value || '';
+
+    const tiposPresentes = Array.from(new Set(eventosOrdenados().map(ev => ev.tipo)));
+    const lista = eventosFiltrados();
+
+    el.innerHTML = `
+      <h2 class="mb-3">Histórico</h2>
+      <div class="table-container">
+        <div class="row g-2 mb-3">
+          <div class="col-md-6">
+            <input type="text" id="filtroEvento" class="form-control" placeholder="Buscar por devedor ou detalhe..." value="${esc(valorCampo)}" oninput="App.renderHistorico()">
+          </div>
+          <div class="col-md-4">
+            <select id="filtroEventoTipo" class="form-select" onchange="App.renderHistorico()">
+              <option value="">Todos os eventos</option>
+              ${tiposPresentes.map(t => `<option value="${esc(t)}"${t === tipoAntes ? ' selected' : ''}>${esc(rotuloEvento(t))}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <table class="table">
+          <thead>
+            <tr><th>Quando</th><th>Evento</th><th>Devedor</th><th>Detalhe</th></tr>
+          </thead>
+          <tbody>
+            ${lista.map(linhaEvento).join('') || '<tr><td colspan="4" class="text-center">Nenhum evento registrado.</td></tr>'}
+          </tbody>
+        </table>
+        <button class="btn btn-outline mt-2" onclick="App.navigateTo('dashboard')">
+          <i class="bi bi-arrow-left me-1"></i>Voltar ao dashboard
+        </button>
+      </div>
+    `;
+
+    const campoDepois = el.querySelector('#filtroEvento');
+    if (campoDepois) {
+      campoDepois.value = valorCampo;
+      if (tinhaFoco) {
+        campoDepois.focus();
+        if (cursor !== null) campoDepois.setSelectionRange(cursor, cursor);
+      }
+    }
+  }
+
+  // Régua semanal: um resumo só, no Telegram, em vez de abrir cobrança por cobrança.
+  async function enviarCobrancaAtrasados() {
+    const atrasadas = [];
+    db.emprestimos.forEach(e => {
+      (e.parcelas || []).forEach(p => {
+        if (!parcelaQuitada(p) && p.due_date && p.due_date < todayStr()) {
+          atrasadas.push({
+            emprestimo: e,
+            numero: p.numero,
+            falta: faltaCentavos(p) / 100,
+            dias: diasDeAtraso(p.due_date),
+            due_date: p.due_date
+          });
+        }
+      });
+    });
+
+    if (!atrasadas.length) {
+      toast('Nenhuma parcela atrasada para cobrar.', 'info');
+      return;
+    }
+
+    atrasadas.sort((a, b) => a.due_date.localeCompare(b.due_date));
+    const total = atrasadas.reduce((s, x) => s + x.falta, 0);
+    const linhas = atrasadas.map(x => {
+      const devedor = getDevedor(x.emprestimo.devedor_id);
+      return `• ${devedor ? devedor.nome : '—'} — ${fmtBRL(x.falta).replace(/\u00a0/g, ' ')} — ${x.dias} dia(s) de atraso`;
+    });
+    const texto = `Cobranças atrasadas (${atrasadas.length})\n\n${linhas.join('\n')}\n\nTotal: ${fmtBRL(total).replace(/\u00a0/g, ' ')}`;
+
+    try {
+      await enviarTelegram(texto);
+      toast('Resumo dos atrasados enviado pro seu Telegram.', 'success');
+    } catch (err) {
+      toast('Falha no Telegram: ' + err.message, 'danger');
+    }
   }
 
   // ============================================================
@@ -2422,6 +2821,13 @@ const App = (() => {
 
     el.innerHTML = `
       <h2 class="mb-3">Backup <span class="small text-muted" style="font-size:.7em;">versão ${APP_VERSAO}</span></h2>
+      <div class="table-container mb-3">
+        <h4 class="mb-3"><i class="bi bi-list-ul me-2"></i>Histórico de eventos</h4>
+        <p class="mb-3">O que aconteceu e quando: pagamentos (inclusive parciais), empréstimos, devedores e cobranças geradas. Fica neste navegador junto com os dados.</p>
+        <button class="btn btn-outline" onclick="App.navigateTo('historico')">
+          <i class="bi bi-clock-history me-1"></i>Ver histórico
+        </button>
+      </div>
       <div class="table-container mb-3">
         <h4 class="mb-3"><i class="bi bi-phone me-2"></i>App no celular</h4>
         <p class="mb-3">${textoInstalacao()}</p>
@@ -2628,6 +3034,7 @@ const App = (() => {
       try {
         const data = JSON.parse(e.target.result);
         db = normalizarDb(data);
+        registrarEvento('backup_restaurado', { detalhe: `Arquivo ${file.name || 'JSON'}` });
         save();
         toast('Backup restaurado!', 'success');
         navigateTo('dashboard');
@@ -2762,6 +3169,9 @@ const App = (() => {
     getReciboMensagem,
     copiarTexto,
     desfazerPagamento,
+    salvarPagamento,
+    enviarCobrancaAtrasados,
+    renderHistorico,
     salvarTelegram,
     detectarChatId,
     enviarTesteTelegram,
