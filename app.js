@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v22';
+  const APP_VERSAO = 'v23';
 
   // Textos que o app manda pro devedor. Ficam no banco (e no backup), então cada
   // um pode escrever com as próprias palavras; {variaveis} são trocadas na hora
@@ -432,6 +432,23 @@ const App = (() => {
   function isoDeTs(ts) {
     const d = new Date(Number(ts) || Date.now());
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  // Data escolhida no formulário (YYYY-MM-DD) → timestamp ao meio-dia local.
+  // O meio-dia evita que o fuso empurre o dia para frente ou para trás, e o
+  // recibo/`paid_date` leem esse ts com isoDeTs, então a data escolhida é a
+  // que aparece em todo lugar.
+  function dataIsoValida(s) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))) return false;
+    const [y, m, d] = String(s).split('-').map(Number);
+    const dt = new Date(y, m - 1, d);
+    return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+  }
+
+  function tsDeDataIso(dataIso) {
+    if (!dataIsoValida(dataIso)) return Date.now();
+    const [y, m, d] = String(dataIso).split('-').map(Number);
+    return new Date(y, m - 1, d, 12, 0, 0, 0).getTime();
   }
 
   function getParcelasAbertas(emprestimo) {
@@ -2777,9 +2794,14 @@ const App = (() => {
         <label for="pagValor">Quanto chegou agora (R$) *</label>
         <input type="number" id="pagValor" class="form-control" step="0.01" min="0.01" max="${falta.toFixed(2)}" value="${falta.toFixed(2)}" required>
       </div>
+      <div class="form-group">
+        <label for="pagData">Quando o dinheiro chegou *</label>
+        <input type="date" id="pagData" class="form-control" max="${todayStr()}" value="${todayStr()}" required>
+      </div>
       <p class="text-muted small mb-0">
         Pode receber parte agora (ex: R$ 50 de R$ 200): a parcela fica como parcial e o que falta continua
-        nas Cobranças. "Receber tudo" quita de uma vez.
+        nas Cobranças. "Receber tudo" quita de uma vez. Se o dinheiro chegou em outro dia, mude a data
+        para o recibo e o Histórico saírem certos.
       </p>
     `;
 
@@ -2830,8 +2852,25 @@ const App = (() => {
       return;
     }
 
+    // Data do recebimento: pode ter chegado antes de o app ser aberto. Ela
+    // vira o ts do lançamento e alimenta o recibo, o `paid_date` da parcela e
+    // o Histórico — antes tudo usava Date.now() e o comprovante saía com a
+    // data do registro, não a do dinheiro.
+    // Campo vazio é recusado de propósito (um `type=date` inválido fica vazio):
+    // gravar com a data de hoje sem o dono ver seria pior que pedir de novo.
+    const campoData = document.getElementById('pagData');
+    const dataIso = campoData ? String(campoData.value || '') : todayStr();
+    if (!dataIsoValida(dataIso)) {
+      toast('Informe a data em que o dinheiro chegou.', 'danger');
+      return;
+    }
+    if (dataIso > todayStr()) {
+      toast('A data do recebimento não pode ser no futuro.', 'danger');
+      return;
+    }
+
     if (!Array.isArray(p.pagamentos)) p.pagamentos = [];
-    p.pagamentos.push({ ts: Date.now(), centavos });
+    p.pagamentos.push({ ts: tsDeDataIso(dataIso), centavos });
     sincronizarParcela(p);
 
     const quitou = parcelaQuitada(p);
@@ -2840,6 +2879,7 @@ const App = (() => {
       devedor_id: e.devedor_id,
       emprestimo_id: e.id,
       detalhe: `${devedor ? devedor.nome : '—'} — ${p.numero}ª parcela — ${fmtBRL(centavos / 100)} de ${fmtBRL(p.amount)}`
+        + (dataIso === todayStr() ? '' : ` — recebido em ${fmtDate(dataIso)}`)
         + (quitou ? '' : ` (faltam ${fmtBRL(faltaCentavos(p) / 100)})`)
     });
 
