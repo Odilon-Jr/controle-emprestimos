@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v23';
+  const APP_VERSAO = 'v24';
 
   // Textos que o app manda pro devedor. Ficam no banco (e no backup), então cada
   // um pode escrever com as próprias palavras; {variaveis} são trocadas na hora
@@ -2169,15 +2169,22 @@ const App = (() => {
 
     const devedor = getDevedor(e.devedor_id);
     const nome = devedor ? devedor.nome : '';
-    // Valor do ÚLTIMO recebimento: numa parcela parcial é o abatimento que
-    // acabou de entrar, não a parcela inteira.
+    // O recibo é do que já entrou NA PARCELA, não do último lançamento: quem
+    // recebeu 80 num dia e 20 no outro tem direito a um comprovante de 100
+    // (antes saía só "Recebi R$ 20,00", parecendo que faltava tudo).
     const lista = Array.isArray(p.pagamentos) ? p.pagamentos : [];
-    const ultimo = lista[lista.length - 1];
-    const valorCentavos = ultimo ? Number(ultimo.centavos) || 0 : recebidoCentavos(p);
+    const valorCentavos = recebidoCentavos(p);
     // fmtBRL usa espaço não separável (NBSP) depois do "R$": normalizar para
     // o texto colado no WhatsApp não sair com espaço estranho.
     const valor = fmtBRL(valorCentavos / 100).replace(/\u00a0/g, ' ');
-    const dataPagto = fmtDate(ultimo ? isoDeTs(ultimo.ts) : (p.paid_date || todayStr()));
+    // Datas de cada recebimento (sem repetir o mesmo dia). Parcela antiga, sem
+    // a lista, cai no `paid_date`.
+    const datas = lista.length
+      ? [...new Set(lista.map(x => isoDeTs(x.ts)).filter(Boolean))].map(iso => fmtDate(iso))
+      : [fmtDate(p.paid_date || todayStr())];
+    const dataPagto = datas.length > 1
+      ? `${datas.slice(0, -1).join(', ')} e ${datas[datas.length - 1]}`
+      : datas[0];
     const descricao = e.descricao || 'empréstimo';
     const falta = faltaCentavos(p) / 100;
     const aberto = (e.parcelas || []).reduce((s, x) => s + faltaCentavos(x) / 100, 0);
@@ -2245,7 +2252,7 @@ const App = (() => {
   // Modelos de mensagem (cobrança e recibo)
   // ============================================================
   const AJUDA_MODELOS = 'Cobrança: {nome}, {valor}, {vencimento} (ou {data}), {parcela}, {descricao}, {saldo}. ' +
-    'Recibo: {nome}, {valor}, {data_pagamento}, {parcela}, {descricao}, {falta}, {referencia}, {saldo}. ' +
+    'Recibo: {nome}, {valor} (total recebido na parcela), {data_pagamento} (todas as datas quando houve mais de um recebimento), {parcela}, {descricao}, {falta}, {referencia}, {saldo}. ' +
     'O que estiver entre chaves é trocado pelos dados do empréstimo; o resto é o seu texto.';
 
   function campoModelo(id, rotulo, valor, linhas) {
@@ -2888,6 +2895,12 @@ const App = (() => {
 
     save();
     renderizarPaginaAtual();
+    // Fecha o modal: sem isso ele ficava aberto com o valor antigo no campo
+    // (quem recebia 80 de 100 e ia lançar os outros 20 clicava em Registrar de
+    // novo e via 80 pré-preenchido, que passava do que faltava). Ao fechar, o
+    // próximo recebimento abre com a falta atualizada — e o recibo da quitação
+    // consegue abrir em seguida, sem modal em cima de modal.
+    closeModal();
 
     if (!quitou) {
       toast(`Pagamento parcial de ${fmtBRL(centavos / 100)} registrado. Faltam ${fmtBRL(faltaCentavos(p) / 100)}.`, 'success');
