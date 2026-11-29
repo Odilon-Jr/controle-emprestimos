@@ -23,7 +23,47 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v20';
+  const APP_VERSAO = 'v22';
+
+  // Textos que o app manda pro devedor. Ficam no banco (e no backup), então cada
+  // um pode escrever com as próprias palavras; {variaveis} são trocadas na hora
+  // de montar a mensagem. Os padrões são exatamente o texto que já era enviado.
+  const MODELOS_PADRAO = {
+    cobrancaWhats: 'Oi {nome}, tudo bem? Lembrete: Parcela de {valor}, vencimento {vencimento}. Pode pagar quando quiser. Obrigado!',
+    cobrancaAssunto: 'Lembrete de pagamento — Parcela de {valor}',
+    cobrancaEmail: 'Olá {nome}!\n\nLembrete: Parcela de {valor}, vencimento {vencimento}.\n\nPode pagar quando puder. Qualquer dúvida é só chamar.\n\nObrigado!',
+    recibo: 'Oi {nome}, pagamento recebido!\n\nRecebi {valor} em {data_pagamento}, {referencia}.\n{saldo}',
+    reciboSaldo: 'Saldo devedor: {saldo}.',
+    reciboQuitado: 'Empréstimo quitado — nada mais a receber.'
+  };
+
+  // id do campo no formulário de edição de cada modelo
+  const MODELOS_CAMPOS = {
+    cobrancaWhats: 'msgCobWhats',
+    cobrancaAssunto: 'msgCobAssunto',
+    cobrancaEmail: 'msgCobEmail',
+    recibo: 'msgRecibo',
+    reciboSaldo: 'msgReciboSaldo',
+    reciboQuitado: 'msgReciboQuitado'
+  };
+
+  // Troca {chave} pelo valor; chave desconhecida fica como está, para o usuário
+  // ver o que digitou errado em vez de a mensagem sair com um buraco.
+  function aplicarModelo(modelo, vars) {
+    return String(modelo === null || modelo === undefined ? '' : modelo)
+      .replace(/\{([a-z_]+)\}/gi, (bruto, chave) => {
+        const k = String(chave).toLowerCase();
+        return Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : bruto;
+      });
+  }
+
+  function getModelos() {
+    if (!db.mensagens || typeof db.mensagens !== 'object' || Array.isArray(db.mensagens)) db.mensagens = {};
+    Object.keys(MODELOS_PADRAO).forEach(k => {
+      if (typeof db.mensagens[k] !== 'string') db.mensagens[k] = MODELOS_PADRAO[k];
+    });
+    return db.mensagens;
+  }
 
   function init() {
     const stored = localStorage.getItem('emprestimos_db');
@@ -98,8 +138,18 @@ const App = (() => {
     if (!Array.isArray(data.emprestimos)) data.emprestimos = [];
     // Backups antigos não têm assinaturas: a lista nasce vazia sem migração.
     if (!Array.isArray(data.assinaturas)) data.assinaturas = [];
+    // Frequência antiga era a string semanal|quinzenal|mensal|bimestral|anual;
+    // vira { n, unidade } na leitura, então backup antigo abre sem migração.
+    data.assinaturas.forEach(a => {
+      if (a && typeof a === 'object') a.frequencia = normalizarFrequencia(a.frequencia);
+    });
     // Histórico de eventos: backup antigo abre com a linha do tempo vazia.
     if (!Array.isArray(data.eventos)) data.eventos = [];
+    // Modelos de mensagem: backup antigo (ou campo faltando) abre com o padrão.
+    if (!data.mensagens || typeof data.mensagens !== 'object' || Array.isArray(data.mensagens)) data.mensagens = {};
+    Object.keys(MODELOS_PADRAO).forEach(k => {
+      if (typeof data.mensagens[k] !== 'string') data.mensagens[k] = MODELOS_PADRAO[k];
+    });
 
     const maiorId = lista => lista.reduce((maior, item) => Math.max(maior, Number(item && item.id) || 0), 0);
     data._seq.devedores = Math.max(Number(data._seq.devedores) || 0, maiorId(data.devedores));
@@ -418,20 +468,35 @@ const App = (() => {
     return { emprestado, recebido, aberto: emprestado - recebido };
   }
 
-  // Mensagens para cobrança (modelo)
+  // Mensagens para cobrança: montadas a partir dos modelos editáveis.
   function getCobrancasMensagem(parcela, emprestimoId) {
     const emprestimo = getEmprestimo(emprestimoId);
-    const devedor = emprestimo ? getDevedor(emprestimo.devedor_id) : null;    // fmtBRL usa espaço não separável (NBSP) depois do "R$"; normalizar evita
+    const devedor = emprestimo ? getDevedor(emprestimo.devedor_id) : null;
+    const modelos = getModelos();
+    // fmtBRL usa espaço não separável (NBSP) depois do "R$"; normalizar evita
     // coisas como "Parcela de R$ R$ 100,00" no texto enviado.
     // Parcela com pagamento parcial cobra o que ainda falta, não o valor cheio.
     const falta = faltaCentavos(parcela) / 100;
-    const descricao = `Parcela de ${fmtBRL(falta || parcela.amount).replace(/\u00a0/g, ' ')}`;
-    const data = getVencimentoEmTexto(parcela);
+    const valor = fmtBRL(falta || parcela.amount).replace(/\u00a0/g, ' ');
+    const vencimento = getVencimentoEmTexto(parcela);
+    const aberto = (emprestimo && emprestimo.parcelas ? emprestimo.parcelas : [])
+      .reduce((s, x) => s + faltaCentavos(x) / 100, 0);
+
+    const vars = {
+      nome: devedor ? devedor.nome : '',
+      valor,
+      vencimento,
+      data: vencimento,
+      parcela: `${parcela.numero}ª`,
+      descricao: emprestimo && emprestimo.descricao ? emprestimo.descricao : 'empréstimo',
+      saldo: fmtBRL(aberto).replace(/\u00a0/g, ' ')
+    };
+
     return {
-      whats: `Oi ${devedor ? devedor.nome : ''}, tudo bem? Lembrete: ${descricao}, vencimento ${data}. Pode pagar quando quiser. Obrigado!`,
+      whats: aplicarModelo(modelos.cobrancaWhats, vars),
       email: {
-        subject: `Lembrete de pagamento — ${descricao}`,
-        body: `Olá ${devedor ? devedor.nome : ''}!\n\nLembrete: ${descricao}, vencimento ${data}.\n\nPode pagar quando puder. Qualquer dúvida é só chamar.\n\nObrigado!`
+        subject: aplicarModelo(modelos.cobrancaAssunto, vars),
+        body: aplicarModelo(modelos.cobrancaEmail, vars)
       }
     };
   }
@@ -1319,16 +1384,63 @@ const App = (() => {
   // dashboard, Cobranças, pagamento, desfazer, saldo do devedor e backup
   // funcionarem sem código novo (e sem um segundo fluxo de pagamento).
 
-  const FREQUENCIAS = {
-    semanal: { label: 'Semanal (1 semana)', meses: 0, dias: 7 },
-    quinzenal: { label: 'Quinzenal (2 semanas)', meses: 0, dias: 14 },
-    mensal: { label: 'Mensal (1 mês)', meses: 1, dias: 0 },
-    bimestral: { label: 'Bimestral (2 meses)', meses: 2, dias: 0 },
-    anual: { label: 'Anual (1 ano)', meses: 12, dias: 0 }
+  // Frequência = um número + uma unidade ("a cada 3 meses" cobre trimestral,
+  // semestral, a cada 10 dias…). Antes era uma lista fechada de 5 opções, o que
+  // deixava trimestral (e qualquer outro intervalo) de fora.
+  const UNIDADES_FREQ = {
+    dia: { singular: 'dia', plural: 'dias', seletor: 'dia(s)' },
+    mes: { singular: 'mês', plural: 'meses', seletor: 'mês(es)' },
+    ano: { singular: 'ano', plural: 'anos', seletor: 'ano(s)' }
   };
 
-  function freqInfo(f) {
-    return FREQUENCIAS[f] || FREQUENCIAS.mensal;
+  // Banco antigo (v15..v21) guardava a string; a conversão acontece na leitura,
+  // então backup velho abre sem migração.
+  const FREQ_ANTIGAS = {
+    semanal: { n: 7, unidade: 'dia' },
+    quinzenal: { n: 14, unidade: 'dia' },
+    mensal: { n: 1, unidade: 'mes' },
+    bimestral: { n: 2, unidade: 'mes' },
+    anual: { n: 1, unidade: 'ano' }
+  };
+
+  // Teto do campo: evita "a cada 0" (laço infinito) e "a cada 9999" (milhares
+  // de cobranças lançadas de uma vez numa data antiga por engano).
+  const FREQ_MAX = 120;
+
+  const FREQ_NOMES = {
+    'dia:1': 'Diário', 'dia:7': 'Semanal', 'dia:14': 'Quinzenal', 'dia:15': 'Quinzenal',
+    'mes:1': 'Mensal', 'mes:2': 'Bimestral', 'mes:3': 'Trimestral', 'mes:4': 'Quadrimestral',
+    'mes:6': 'Semestral', 'mes:12': 'Anual', 'ano:1': 'Anual'
+  };
+
+  function normalizarFrequencia(f) {
+    if (typeof f === 'string') return FREQ_ANTIGAS[f] || { n: 1, unidade: 'mes' };
+    const n = Math.floor(Number(f && f.n));
+    const unidade = f && UNIDADES_FREQ[f.unidade] ? f.unidade : 'mes';
+    if (!isFinite(n) || n < 1) return { n: 1, unidade: 'mes' };
+    return { n, unidade };
+  }
+
+  // "3 meses", "1 mês", "1 ano" (12 meses é o mesmo que 1 ano).
+  function freqIntervalo(f) {
+    const { n, unidade } = normalizarFrequencia(f);
+    if (unidade === 'mes' && n === 12) return '1 ano';
+    const u = UNIDADES_FREQ[unidade];
+    return `${n} ${n === 1 ? u.singular : u.plural}`;
+  }
+
+  function freqNome(f) {
+    const { n, unidade } = normalizarFrequencia(f);
+    if (unidade === 'mes' && n === 12) return 'Anual';
+    return FREQ_NOMES[`${unidade}:${n}`] || '';
+  }
+
+  // "Trimestral (3 meses)" quando o intervalo tem nome; "A cada 10 dias" quando não.
+  function freqLabel(f) {
+    const { n, unidade } = normalizarFrequencia(f);
+    const nome = freqNome({ n, unidade });
+    const detalhe = freqIntervalo({ n, unidade });
+    return nome ? `${nome} (${detalhe})` : `A cada ${detalhe}`;
   }
 
   function listaAssinaturas() {
@@ -1352,10 +1464,11 @@ const App = (() => {
   // dia 31 nunca voltaria.
   function vencimentoAssinatura(a, n) {
     if (!a || !a.primeiro_vencimento) return '';
-    const info = freqInfo(a.frequencia);
+    const { n: passo, unidade } = normalizarFrequencia(a.frequencia);
     const periodo = Number(n) || 0;
-    if (info.dias) return somaDias(a.primeiro_vencimento, info.dias * periodo);
-    return addMonthsToDate(a.primeiro_vencimento, info.meses * periodo);
+    if (unidade === 'dia') return somaDias(a.primeiro_vencimento, passo * periodo);
+    const meses = unidade === 'ano' ? 12 * passo : passo;
+    return addMonthsToDate(a.primeiro_vencimento, meses * periodo);
   }
 
   function periodoEmTexto(venc) {
@@ -1463,18 +1576,15 @@ const App = (() => {
     return criadas;
   }
 
-  // Quanto as assinaturas ativas renderiam por mês (semanal/quinzenal/anual
-  // convertidos), só para o número do dashboard.
+  // Quanto as assinaturas ativas renderiam por mês (qualquer intervalo
+  // convertido), só para o número do dashboard.
   function valorMensalAssinaturas() {
     return listaAssinaturas().filter(a => a.ativa).reduce((soma, a) => {
       const v = Number(a.valor) || 0;
-      switch (a.frequencia) {
-        case 'semanal': return soma + (v * 52 / 12);
-        case 'quinzenal': return soma + (v * 26 / 12);
-        case 'bimestral': return soma + (v / 2);
-        case 'anual': return soma + (v / 12);
-        default: return soma + v;
-      }
+      const { n, unidade } = normalizarFrequencia(a.frequencia);
+      if (unidade === 'dia') return soma + v * (365.25 / 12) / n;
+      if (unidade === 'ano') return soma + v / (12 * n);
+      return soma + v / n;
     }, 0);
   }
 
@@ -1506,7 +1616,7 @@ const App = (() => {
             ${a.ativa ? '' : '<span class="badge badge-pendente">Pausada</span>'}
           </td>
           <td>${fmtBRL(a.valor)}</td>
-          <td>${freqInfo(a.frequencia).label}</td>
+          <td>${freqLabel(a.frequencia)}</td>
           <td>${a.ativa ? `${fmtDate(proxima.venc)} <span class="text-muted small">(${periodoEmTexto(proxima.venc)}${proxima.abertas > 1 ? ` · ${proxima.abertas} em aberto` : ''})</span>` : '—'}</td>
           <td>
             <button class="btn btn-sm btn-outline" onclick="App.gerarCobrancaAssinaturaAgora(${a.id})" title="Gerar a próxima cobrança agora">
@@ -1558,8 +1668,9 @@ const App = (() => {
     const devedoresOptions = db.devedores
       .map(d => `<option value="${d.id}"${a && d.id === a.devedor_id ? ' selected' : ''}>${esc(d.nome)}</option>`)
       .join('');
-    const frequenciasOptions = Object.keys(FREQUENCIAS)
-      .map(f => `<option value="${f}"${(a ? a.frequencia : 'mensal') === f ? ' selected' : ''}>${FREQUENCIAS[f].label}</option>`)
+    const freqInicial = normalizarFrequencia(a ? a.frequencia : 'mensal');
+    const unidadesOptions = Object.keys(UNIDADES_FREQ)
+      .map(u => `<option value="${u}"${freqInicial.unidade === u ? ' selected' : ''}>${UNIDADES_FREQ[u].seletor}</option>`)
       .join('');
 
     const body = `
@@ -1580,12 +1691,17 @@ const App = (() => {
           <input type="number" id="assValor" class="form-control" step="0.01" min="0.01" value="${a ? a.valor : ''}" required>
         </div>
         <div class="form-group">
-          <label for="assFrequencia">Frequência *</label>
-          <select id="assFrequencia" class="form-select">${frequenciasOptions}</select>
+          <label for="assFreqN">Criar uma cobrança nova a cada *</label>
+          <div class="d-flex gap-2">
+            <input type="number" id="assFreqN" class="form-control" style="max-width:110px;" min="1" max="${FREQ_MAX}" step="1"
+              value="${freqInicial.n}" required oninput="App.atualizarPreviaFrequencia()">
+            <select id="assFreqUnidade" class="form-select" onchange="App.atualizarPreviaFrequencia()">${unidadesOptions}</select>
+          </div>
+          <div class="form-text" id="assFreqPrevia"></div>
         </div>
         <div class="form-group">
           <label for="assVencimento">Primeiro vencimento *</label>
-          <input type="date" id="assVencimento" class="form-control" value="${a ? a.primeiro_vencimento : todayStr()}" required>
+          <input type="date" id="assVencimento" class="form-control" value="${a ? a.primeiro_vencimento : todayStr()}" required onchange="App.atualizarPreviaFrequencia()">
         </div>
         <div class="form-check mb-2">
           <input type="checkbox" id="assAtiva" class="form-check-input" ${!a || a.ativa ? 'checked' : ''}>
@@ -1602,13 +1718,39 @@ const App = (() => {
       { label: 'Salvar', class: 'btn-primary', onclick: `App.salvarAssinatura(${a ? a.id : 'null'})` },
       { label: 'Cancelar', class: 'btn-outline', onclick: 'App.closeModal()' }
     ]);
+
+    atualizarPreviaFrequencia();
+  }
+
+  // "Trimestral — uma cobrança a cada 3 meses, começando em 01/03/2026."
+  function atualizarPreviaFrequencia() {
+    const el = document.getElementById('assFreqPrevia');
+    if (!el) return;
+
+    const campoN = document.getElementById('assFreqN');
+    const campoUnidade = document.getElementById('assFreqUnidade');
+    const n = parseInt(campoN ? campoN.value : '', 10);
+    const unidade = campoUnidade ? campoUnidade.value : 'mes';
+
+    if (!n || n < 1 || n > FREQ_MAX) {
+      el.textContent = `Escolha um número de 1 a ${FREQ_MAX}.`;
+      return;
+    }
+
+    const freq = normalizarFrequencia({ n, unidade });
+    const nome = freqNome(freq);
+    const campoVenc = document.getElementById('assVencimento');
+    const venc = campoVenc ? campoVenc.value : '';
+    el.textContent = `${nome ? nome + ' — ' : ''}uma cobrança a cada ${freqIntervalo(freq)}` +
+      (venc ? `, começando em ${fmtDate(venc)}` : '') + '.';
   }
 
   function salvarAssinatura(id) {
     const devedorId = parseInt(document.getElementById('assDevedor').value, 10);
     const nome = document.getElementById('assNome').value.trim();
     const valor = parseFloat(document.getElementById('assValor').value);
-    const frequencia = document.getElementById('assFrequencia').value;
+    const freqNumero = parseInt(document.getElementById('assFreqN').value, 10);
+    const freqUnidade = document.getElementById('assFreqUnidade').value;
     const primeiroVencimento = document.getElementById('assVencimento').value;
     const ativa = document.getElementById('assAtiva').checked;
 
@@ -1624,10 +1766,16 @@ const App = (() => {
       toast('Informe o valor da cobrança.', 'danger');
       return;
     }
+    if (!freqNumero || freqNumero < 1 || freqNumero > FREQ_MAX) {
+      toast(`Informe um número de 1 a ${FREQ_MAX} — a cada quantos dias, meses ou anos a cobrança se repete.`, 'danger');
+      return;
+    }
     if (!primeiroVencimento) {
       toast('Informe o primeiro vencimento.', 'danger');
       return;
     }
+
+    const frequencia = normalizarFrequencia({ n: freqNumero, unidade: freqUnidade });
 
     // Primeiro vencimento no passado lança todas as cobranças retroativas de uma
     // vez: pergunta antes. Cancelar mantém o formulário aberto para corrigir a data.
@@ -1644,6 +1792,7 @@ const App = (() => {
       const devedor = getDevedor(devedorId);
       const soma = valor * atrasadas.length;
       const aviso = `O primeiro vencimento (${fmtDate(primeiroVencimento)}) está no passado.\n\n` +
+        `Repetição: ${freqLabel(frequencia)}.\n\n` +
         `Ao salvar, ${atrasadas.length} cobrança(s) já vencidas serão lançadas de uma vez para ` +
         `${devedor ? devedor.nome : 'o devedor'} — de ${fmtDate(atrasadas[0].venc)} a ` +
         `${fmtDate(atrasadas[atrasadas.length - 1].venc)}, somando ${fmtBRL(soma)}.\n\n` +
@@ -1660,7 +1809,7 @@ const App = (() => {
       a.frequencia = frequencia;
       a.primeiro_vencimento = primeiroVencimento;
       a.ativa = ativa;
-      registrarEvento('assinatura_editada', { devedor_id: devedorId, detalhe: `${nome} — ${fmtBRL(valor)} — ${freqInfo(frequencia).label}` });
+      registrarEvento('assinatura_editada', { devedor_id: devedorId, detalhe: `${nome} — ${fmtBRL(valor)} — ${freqLabel(frequencia)}` });
       save();
       closeModal();
     } else {
@@ -1674,7 +1823,7 @@ const App = (() => {
         periodo_atual: 0,
         ativa
       });
-      registrarEvento('assinatura_criada', { devedor_id: devedorId, detalhe: `${nome} — ${fmtBRL(valor)} — ${freqInfo(frequencia).label}` });
+      registrarEvento('assinatura_criada', { devedor_id: devedorId, detalhe: `${nome} — ${fmtBRL(valor)} — ${freqLabel(frequencia)}` });
       save();
       closeModal();
     }
@@ -1777,7 +1926,10 @@ const App = (() => {
 
     el.innerHTML = `
       <h2 class="mb-3">Cobranças</h2>
-      <div class="d-flex justify-content-end mb-3">
+      <div class="d-flex justify-content-end gap-2 mb-3 flex-wrap">
+        <button class="btn btn-outline" onclick="App.abrirMensagens()">
+          <i class="bi bi-chat-square-text me-1"></i>Editar mensagens
+        </button>
         <button class="btn btn-outline" onclick="App.enviarCobrancaAtrasados()">
           <i class="bi bi-telegram me-1"></i>Cobrar atrasados no Telegram
         </button>
@@ -1910,7 +2062,12 @@ const App = (() => {
         <strong>Parcela ${p.numero}ª:</strong> ${fmtBRL(faltaCentavos(p) / 100)} — Vencimento: ${getVencimentoEmTexto(p)}
         ${recebidoCentavos(p) > 0 ? `<div class="small text-warning">Pagamento parcial: já recebido ${fmtBRL(recebidoCentavos(p) / 100)} de ${fmtBRL(p.amount)}.</div>` : ''}
       </div>
-      <h5 class="mt-4">Modelo de mensagem</h5>
+      <div class="d-flex justify-content-between align-items-center mt-4 mb-2">
+        <h5 class="mb-0">Modelo de mensagem</h5>
+        <button class="btn btn-sm btn-outline" onclick="App.editarMensagens()">
+          <i class="bi bi-pencil me-1"></i>Editar
+        </button>
+      </div>
       <div class="mb-2">
         <strong>WhatsApp:</strong>
         <div class="input-group mb-2">
@@ -2010,13 +2167,25 @@ const App = (() => {
     const referencia = falta > 0
       ? `referente a um abatimento da ${p.numero}ª parcela de ${descricao} (faltam ${fmtBRL(falta).replace(/\u00a0/g, ' ')} dessa parcela)`
       : `referente à ${p.numero}ª parcela de ${descricao}`;
-    const saldo = aberto > 0
-      ? `Saldo devedor: ${fmtBRL(aberto).replace(/\u00a0/g, ' ')}.`
-      : 'Empréstimo quitado — nada mais a receber.';
+    const saldoTexto = fmtBRL(aberto).replace(/\u00a0/g, ' ');
+    const modelos = getModelos();
 
-    return `Oi ${nome}, pagamento recebido!\n\n` +
-      `Recebi ${valor} em ${dataPagto}, ${referencia}.\n` +
-      `${saldo}`;
+    const vars = {
+      nome,
+      valor,
+      data_pagamento: dataPagto,
+      parcela: `${p.numero}ª`,
+      descricao,
+      falta: fmtBRL(falta).replace(/\u00a0/g, ' '),
+      referencia,
+      // {saldo} já vem com a frase inteira (saldo em aberto ou quitado), para
+      // as duas situações continuarem editáveis separadamente.
+      saldo: aberto > 0
+        ? aplicarModelo(modelos.reciboSaldo, { saldo: saldoTexto, nome })
+        : aplicarModelo(modelos.reciboQuitado, { nome, descricao })
+    };
+
+    return aplicarModelo(modelos.recibo, vars);
   }
 
   function abrirRecibo(emprestimoId, parcelaNumero) {
@@ -2041,6 +2210,7 @@ const App = (() => {
       </div>
     `;
     showModal('Recibo do pagamento', body, [
+      { label: 'Editar mensagem', class: 'btn-outline', onclick: 'App.editarMensagens()' },
       { label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' }
     ]);
   }
@@ -2052,6 +2222,77 @@ const App = (() => {
     const e = getEmprestimo(emprestimoId);
     const devedor = e ? getDevedor(e.devedor_id) : null;
     abrirWhatsApp(recibo, devedor && (devedor.whatsapp || devedor.telefone));
+  }
+
+  // ============================================================
+  // Modelos de mensagem (cobrança e recibo)
+  // ============================================================
+  const AJUDA_MODELOS = 'Cobrança: {nome}, {valor}, {vencimento} (ou {data}), {parcela}, {descricao}, {saldo}. ' +
+    'Recibo: {nome}, {valor}, {data_pagamento}, {parcela}, {descricao}, {falta}, {referencia}, {saldo}. ' +
+    'O que estiver entre chaves é trocado pelos dados do empréstimo; o resto é o seu texto.';
+
+  function campoModelo(id, rotulo, valor, linhas) {
+    const campo = linhas
+      ? `<textarea id="${id}" class="form-control" rows="${linhas}">${esc(valor)}</textarea>`
+      : `<input type="text" id="${id}" class="form-control" value="${esc(valor)}">`;
+    return `<div class="mb-3"><label class="form-label" for="${id}">${rotulo}</label>${campo}</div>`;
+  }
+
+  function abrirMensagens() {
+    const m = getModelos();
+    const body = `
+      <p class="small text-muted mb-3">Escreva do seu jeito. As variáveis entre chaves são trocadas na hora de montar a mensagem; o resto vai como você escreveu.</p>
+      <h6 class="mb-2">Cobrança</h6>
+      ${campoModelo('msgCobWhats', 'WhatsApp', m.cobrancaWhats, 3)}
+      ${campoModelo('msgCobAssunto', 'Assunto do e-mail', m.cobrancaAssunto, 0)}
+      ${campoModelo('msgCobEmail', 'Corpo do e-mail', m.cobrancaEmail, 4)}
+      <h6 class="mb-2 mt-4">Recibo</h6>
+      ${campoModelo('msgRecibo', 'Mensagem do recibo', m.recibo, 5)}
+      ${campoModelo('msgReciboSaldo', 'Frase do saldo em aberto', m.reciboSaldo, 0)}
+      ${campoModelo('msgReciboQuitado', 'Frase quando o empréstimo é quitado', m.reciboQuitado, 0)}
+      <p class="small text-muted mb-0">${esc(AJUDA_MODELOS)}</p>
+    `;
+    showModal('Mensagens', body, [
+      { label: 'Restaurar padrão', class: 'btn-outline', onclick: 'App.restaurarMensagensPadrao()' },
+      { label: 'Salvar', class: 'btn-primary', onclick: 'App.salvarMensagens()' },
+      { label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' }
+    ]);
+  }
+
+  // Fecha o modal atual (cobrança/recibo) antes de abrir o editor: modal em
+  // cima de modal prende o backdrop do Bootstrap.
+  function editarMensagens() {
+    closeModal();
+    abrirDepoisDoModalAtual(abrirMensagens);
+  }
+
+  function restaurarMensagensPadrao() {
+    Object.keys(MODELOS_CAMPOS).forEach(k => {
+      const el = document.getElementById(MODELOS_CAMPOS[k]);
+      if (el) el.value = MODELOS_PADRAO[k];
+    });
+    toast('Padrão restaurado nos campos. Clique em Salvar para gravar.', 'info');
+  }
+
+  function salvarMensagens() {
+    const novo = {};
+    Object.keys(MODELOS_CAMPOS).forEach(k => {
+      const el = document.getElementById(MODELOS_CAMPOS[k]);
+      novo[k] = el ? el.value : MODELOS_PADRAO[k];
+    });
+    // Mensagem principal vazia deixaria a cobrança/recibo em branco no WhatsApp.
+    if (!novo.cobrancaWhats.trim() || !novo.recibo.trim()) {
+      toast('A mensagem de cobrança e a do recibo não podem ficar vazias.', 'warning');
+      return;
+    }
+    // Assunto e frases (saldo/quitado) em branco voltam ao padrão.
+    Object.keys(MODELOS_PADRAO).forEach(k => {
+      if (!novo[k] || !novo[k].trim()) novo[k] = MODELOS_PADRAO[k];
+    });
+    db.mensagens = novo;
+    save();
+    closeModal();
+    toast('Mensagens salvas.', 'success');
   }
 
   // Mostrar um modal em cima do outro deixa o backdrop preso no Bootstrap:
@@ -3155,6 +3396,7 @@ const App = (() => {
     excluirEmprestimo,
     excluirCobrancaAssinatura,
     abrirAssinatura,
+    atualizarPreviaFrequencia,
     salvarAssinatura,
     excluirAssinatura,
     gerarCobrancaAssinaturaAgora,
@@ -3167,6 +3409,10 @@ const App = (() => {
     abrirRecibo,
     abrirWhatsAppRecibo,
     getReciboMensagem,
+    abrirMensagens,
+    editarMensagens,
+    salvarMensagens,
+    restaurarMensagensPadrao,
     copiarTexto,
     desfazerPagamento,
     salvarPagamento,
