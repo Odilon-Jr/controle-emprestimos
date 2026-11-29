@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v25';
+  const APP_VERSAO = 'v26';
 
   // Textos que o app manda pro devedor. Ficam no banco (e no backup), então cada
   // um pode escrever com as próprias palavras; {variaveis} são trocadas na hora
@@ -34,7 +34,8 @@ const App = (() => {
     cobrancaEmail: 'Olá {nome}!\n\nLembrete: Parcela de {valor}, vencimento {vencimento}.\n\nPode pagar quando puder. Qualquer dúvida é só chamar.\n\nObrigado!',
     recibo: 'Oi {nome}, pagamento recebido!\n\nRecebi {valor} em {data_pagamento}, {referencia}.\n{saldo}',
     reciboSaldo: 'Saldo devedor: {saldo}.',
-    reciboQuitado: 'Empréstimo quitado — nada mais a receber.'
+    reciboQuitado: 'Empréstimo quitado — nada mais a receber.',
+    cobrancaDevedor: 'Oi {nome}, tudo bem? Segue o que está em aberto:\n\n{lista}\n\nTotal em aberto: {total}'
   };
 
   // id do campo no formulário de edição de cada modelo
@@ -44,7 +45,8 @@ const App = (() => {
     cobrancaEmail: 'msgCobEmail',
     recibo: 'msgRecibo',
     reciboSaldo: 'msgReciboSaldo',
-    reciboQuitado: 'msgReciboQuitado'
+    reciboQuitado: 'msgReciboQuitado',
+    cobrancaDevedor: 'msgCobDevedor'
   };
 
   // Troca {chave} pelo valor; chave desconhecida fica como está, para o usuário
@@ -887,7 +889,13 @@ const App = (() => {
         </tbody>
       </table>
     `;
-    showModal(`Devedor: ${d.nome}`, body, [{ label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' }]);
+    const botoesDevedor = [];
+    // Só faz sentido cobrar quem tem algo aberto.
+    if (balance.aberto > 0) {
+      botoesDevedor.push({ label: '<i class="bi bi-whatsapp me-1"></i>Cobrar tudo', class: 'btn-primary', onclick: `App.abrirCobrancaDevedor(${id})` });
+    }
+    botoesDevedor.push({ label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' });
+    showModal(`Devedor: ${d.nome}`, body, botoesDevedor);
   }
 
   function editarDevedor(id) {
@@ -1947,6 +1955,7 @@ const App = (() => {
 
     const nestaSemanana = ordenado.filter(p => p.due_date >= hoje && p.due_date <= semanaStr);
     const atrasados = ordenado.filter(p => p.due_date < hoje);
+    const cobrancasDevedor = getDevedoresComCobranca();
 
     el.innerHTML = `
       <h2 class="mb-3">Cobranças</h2>
@@ -1980,6 +1989,34 @@ const App = (() => {
             <div class="stat-value">${fmtBRL(ordenado.reduce((s, p) => s + p.amount, 0))}</div>
           </div>
         </div>
+      </div>
+      <h4 class="mb-3">Cobrar por devedor</h4>
+      <p class="small text-muted mb-2">Uma mensagem só, com todas as parcelas em aberto da pessoa — vencidas e a vencer — e o total no fim.</p>
+      <div class="table-container mb-4">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Devedor</th>
+              <th>Em aberto</th>
+              <th>Vencidas</th>
+              <th>Ações</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${cobrancasDevedor.length ? cobrancasDevedor.map(c => `
+              <tr>
+                <td>${esc(c.nome)}</td>
+                <td>${fmtBRL(c.total)} <span class="small text-muted">(${c.itens.length} ${c.itens.length === 1 ? 'parcela' : 'parcelas'})</span></td>
+                <td>${c.vencidas ? `<span class="badge badge-atrasado">${c.vencidas}</span>` : '—'}</td>
+                <td>
+                  <button class="btn btn-sm btn-outline" onclick="App.abrirCobrancaDevedor(${c.devedor_id})" title="Cobrar tudo numa mensagem só">
+                    <i class="bi bi-whatsapp me-1"></i>Cobrar no WhatsApp
+                  </button>
+                </td>
+              </tr>
+            `).join('') : '<tr><td colspan="4" class="text-center">Nada em aberto para cobrar</td></tr>'}
+          </tbody>
+        </table>
       </div>
       <h4 class="mb-3">Atrasados</h4>
       <div class="table-container mb-4">
@@ -2167,6 +2204,127 @@ const App = (() => {
     abrirWhatsApp(getCobrancasMensagem(p, emprestimoId).whats, numero);
   }
 
+  // Cobrança consolidada por devedor: uma mensagem só com todas as parcelas
+  // em aberto daquela pessoa. Antes, quem tinha 3 parcelas atrasadas recebia
+  // 3 mensagens separadas (uma por parcela).
+  function getCobrancasAbertasDevedor(devedorId) {
+    const itens = [];
+    db.emprestimos.filter(e => e.devedor_id === devedorId).forEach(e => {
+      (e.parcelas || []).forEach(p => {
+        const falta = faltaCentavos(p);
+        if (!falta || !p.due_date) return;
+        itens.push({
+          emprestimo_id: e.id,
+          descricao: e.descricao || 'empréstimo',
+          numero: p.numero,
+          falta: falta / 100,
+          parcial: recebidoCentavos(p) > 0,
+          due_date: p.due_date
+        });
+      });
+    });
+    // Data crescente: as vencidas vêm em cima, como na tela de Cobranças.
+    itens.sort((a, b) => a.due_date.localeCompare(b.due_date) || a.numero - b.numero);
+    return itens;
+  }
+
+  function linhaCobrancaDevedor(item) {
+    const valor = fmtBRL(item.falta).replace(/\u00a0/g, ' ');
+    const venc = fmtDate(item.due_date);
+    const parcela = `${item.numero}ª parcela de ${item.descricao}${item.parcial ? ' (parcial)' : ''}`;
+    const hoje = todayStr();
+    if (item.due_date < hoje) {
+      const dias = diasDeAtraso(item.due_date);
+      return `• ${valor} — ${parcela} — venceu em ${venc} (${dias} ${dias === 1 ? 'dia' : 'dias'} de atraso)`;
+    }
+    if (item.due_date === hoje) return `• ${valor} — ${parcela} — vence hoje (${venc})`;
+    return `• ${valor} — ${parcela} — vence em ${venc}`;
+  }
+
+  // Fila de cobrança: primeiro quem tem mais parcela vencida, depois o maior
+  // total em aberto. Devedor sem nada aberto não entra.
+  function getDevedoresComCobranca() {
+    const lista = [];
+    db.devedores.forEach(d => {
+      const itens = getCobrancasAbertasDevedor(d.id);
+      if (!itens.length) return;
+      lista.push({
+        devedor_id: d.id,
+        nome: d.nome,
+        itens,
+        total: itens.reduce((s, x) => s + x.falta, 0),
+        vencidas: itens.filter(x => x.due_date < todayStr()).length
+      });
+    });
+    return lista.sort((a, b) => (b.vencidas - a.vencidas) || (b.total - a.total) || String(a.nome).localeCompare(String(b.nome), 'pt-BR'));
+  }
+
+  function getCobrancaDevedorMensagem(devedorId) {
+    const d = getDevedor(devedorId);
+    if (!d) return '';
+    const itens = getCobrancasAbertasDevedor(devedorId);
+    if (!itens.length) return '';
+    const total = itens.reduce((s, x) => s + x.falta, 0);
+    return aplicarModelo(getModelos().cobrancaDevedor, {
+      nome: d.nome,
+      quantidade: String(itens.length),
+      lista: itens.map(linhaCobrancaDevedor).join('\n'),
+      total: fmtBRL(total).replace(/\u00a0/g, ' ')
+    });
+  }
+
+  function abrirCobrancaDevedor(devedorId) {
+    const d = getDevedor(devedorId);
+    if (!d) return;
+
+    const mensagem = getCobrancaDevedorMensagem(devedorId);
+    if (!mensagem) {
+      toast('Nada em aberto para cobrar deste devedor.', 'info');
+      return;
+    }
+
+    const itens = getCobrancasAbertasDevedor(devedorId);
+    const total = itens.reduce((s, x) => s + x.falta, 0);
+    const numeroDevedor = normalizarTelefone(d.whatsapp || d.telefone);
+
+    const body = `
+      <div class="mb-3">
+        <strong>Devedor:</strong> ${esc(d.nome)}
+      </div>
+      <div class="mb-3">
+        <strong>Em aberto:</strong> ${itens.length} ${itens.length === 1 ? 'parcela' : 'parcelas'} — ${fmtBRL(total)}
+      </div>
+      <ul class="small mb-4">
+        ${itens.map(x => `<li>${esc(fmtBRL(x.falta))} — ${x.numero}ª parcela de ${esc(x.descricao)} — ${esc(fmtDate(x.due_date))}${x.due_date < todayStr() ? ' <span class="badge badge-atrasado">Atrasada</span>' : ''}</li>`).join('')}
+      </ul>
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <h5 class="mb-0">Modelo de mensagem</h5>
+        <button class="btn btn-sm btn-outline" onclick="App.editarMensagens()">
+          <i class="bi bi-pencil me-1"></i>Editar
+        </button>
+      </div>
+      <textarea id="cobrancaDevedorTexto" class="form-control" rows="8" readonly>${esc(mensagem)}</textarea>
+      <div class="small mt-2 ${numeroDevedor ? 'text-muted' : 'text-warning'}">
+        ${numeroDevedor
+          ? `Abrir no seu WhatsApp, na conversa de +${numeroDevedor}`
+          : 'Devedor sem WhatsApp/telefone cadastrado: o WhatsApp vai pedir para você escolher o contato.'}
+      </div>
+    `;
+
+    abrirDepoisDoModalAtual(() => showModal(`Cobrar ${d.nome}`, body, [
+      { label: '<i class="bi bi-whatsapp me-1"></i>Abrir WhatsApp', class: 'btn-primary', onclick: `App.abrirWhatsAppCobrancaDevedor(${devedorId})` },
+      { label: '<i class="bi bi-clipboard me-1"></i>Copiar', class: 'btn-outline', onclick: 'App.copiarTexto(\'cobrancaDevedorTexto\')' },
+      { label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' }
+    ]));
+  }
+
+  function abrirWhatsAppCobrancaDevedor(devedorId) {
+    const mensagem = getCobrancaDevedorMensagem(devedorId);
+    if (!mensagem) return;
+    const d = getDevedor(devedorId);
+    abrirWhatsApp(mensagem, d && (d.whatsapp || d.telefone));
+  }
+
   // Recibo do pagamento: texto pronto para mandar ao devedor, que evita o
   // desgaste do "eu já paguei". Derivado do banco na hora, nunca guardado:
   // reabrir meses depois mostra o saldo atual, não um valor velho.
@@ -2263,6 +2421,7 @@ const App = (() => {
   // ============================================================
   const AJUDA_MODELOS = 'Cobrança: {nome}, {valor}, {vencimento} (ou {data}), {parcela}, {descricao}, {saldo}. ' +
     'Recibo: {nome}, {valor} (total recebido na parcela), {data_pagamento} (todas as datas quando houve mais de um recebimento), {parcela}, {descricao}, {falta}, {referencia}, {saldo}. ' +
+    'Cobrança por devedor: {nome}, {lista} (uma linha por parcela em aberto), {total}, {quantidade}. ' +
     'O que estiver entre chaves é trocado pelos dados do empréstimo; o resto é o seu texto.';
 
   function campoModelo(id, rotulo, valor, linhas) {
@@ -2280,6 +2439,7 @@ const App = (() => {
       ${campoModelo('msgCobWhats', 'WhatsApp', m.cobrancaWhats, 3)}
       ${campoModelo('msgCobAssunto', 'Assunto do e-mail', m.cobrancaAssunto, 0)}
       ${campoModelo('msgCobEmail', 'Corpo do e-mail', m.cobrancaEmail, 4)}
+      ${campoModelo('msgCobDevedor', 'Cobrança por devedor (todas as parcelas em aberto)', m.cobrancaDevedor, 5)}
       <h6 class="mb-2 mt-4">Recibo</h6>
       ${campoModelo('msgRecibo', 'Mensagem do recibo', m.recibo, 5)}
       ${campoModelo('msgReciboSaldo', 'Frase do saldo em aberto', m.reciboSaldo, 0)}
@@ -3587,6 +3747,11 @@ const App = (() => {
     abrirCobranca,
     abrirWhatsApp,
     abrirWhatsAppCobranca,
+    getCobrancasAbertasDevedor,
+    getDevedoresComCobranca,
+    getCobrancaDevedorMensagem,
+    abrirCobrancaDevedor,
+    abrirWhatsAppCobrancaDevedor,
     normalizarTelefone,
     abrirEmail,
     abrirEmailCobranca,
