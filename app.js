@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v24';
+  const APP_VERSAO = 'v25';
 
   // Textos que o app manda pro devedor. Ficam no banco (e no backup), então cada
   // um pode escrever com as próprias palavras; {variaveis} são trocadas na hora
@@ -1170,6 +1170,13 @@ const App = (() => {
           `).join('')}
         </tbody>
       </table>
+      ${parcelasAbertas.length ? `
+        <div class="d-flex justify-content-end mt-3">
+          <button class="btn btn-outline" onclick="App.adicionarAoCalendario(${e.id})" title="Baixar um arquivo .ics com as parcelas em aberto deste empréstimo">
+            <i class="bi bi-calendar-plus me-1"></i>Adicionar ao calendário
+          </button>
+        </div>
+      ` : ''}
     `;
     showModal(`Empréstimo: ${e.descricao || '—'}`, body, [
       { label: '<i class="bi bi-pencil me-1"></i>Editar', class: 'btn-outline', onclick: `App.abrirEditarEmprestimo(${e.id})` },
@@ -1949,6 +1956,9 @@ const App = (() => {
         </button>
         <button class="btn btn-outline" onclick="App.enviarCobrancaAtrasados()">
           <i class="bi bi-telegram me-1"></i>Cobrar atrasados no Telegram
+        </button>
+        <button class="btn btn-outline" onclick="App.adicionarAoCalendario()" title="Baixar um arquivo .ics com todos os vencimentos em aberto">
+          <i class="bi bi-calendar-plus me-1"></i>Adicionar ao calendário
         </button>
       </div>
       <div class="row g-3 mb-4">
@@ -3303,6 +3313,127 @@ const App = (() => {
     });
   }
 
+  // ------------------------------------------------------------
+  // Calendário (.ics) dos vencimentos. O app não roda em segundo plano e não
+  // manda push; quem avisa é o calendário do celular. Um evento de dia
+  // inteiro por parcela em aberto, com lembrete no próprio dia.
+  // ------------------------------------------------------------
+  // Texto de campo iCalendar: barra invertida, ponto e vírgula, vírgula e
+  // quebra de linha têm significado e precisam ser escapados (nome com
+  // vírgula, tipo "Silva, Ana", quebraria o evento).
+  function icsTexto(s) {
+    return String(s === null || s === undefined ? '' : s)
+      .replace(/\\/g, '\\\\')
+      .replace(/;/g, '\\;')
+      .replace(/,/g, '\\,')
+      .replace(/\r?\n/g, '\\n');
+  }
+
+  // RFC 5545: linha de no máximo 75 octetos, continuação começando com um
+  // espaço. A conta é em bytes (acento ocupa 2), não em caracteres.
+  function icsDobrar(linha) {
+    const enc = new TextEncoder();
+    const partes = [];
+    let atual = '';
+    for (const ch of String(linha)) {
+      if (atual && enc.encode(atual + ch).length > 73) {
+        partes.push(atual);
+        atual = ch;
+      } else {
+        atual += ch;
+      }
+    }
+    if (atual) partes.push(atual);
+    return partes.join('\r\n ');
+  }
+
+  function icsData(iso, maisDias) {
+    const [y, m, d] = String(iso || todayStr()).split('-').map(Number);
+    const dt = new Date(y, m - 1, d + (maisDias || 0));
+    return `${dt.getFullYear()}${String(dt.getMonth() + 1).padStart(2, '0')}${String(dt.getDate()).padStart(2, '0')}`;
+  }
+
+  function icsAgora() {
+    const d = new Date();
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}T${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`;
+  }
+
+  // Sem id = todas as parcelas em aberto; com id = só as daquele empréstimo.
+  function gerarICS(emprestimoId) {
+    const alvo = (emprestimoId === undefined || emprestimoId === null) ? null : getEmprestimo(emprestimoId);
+    const emprestimos = alvo ? [alvo] : db.emprestimos;
+    const stamp = icsAgora();
+    const linhas = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//Controle de Emprestimos//PT-BR',
+      'CALSCALE:GREGORIAN',
+      'METHOD:PUBLISH'
+    ];
+    let eventos = 0;
+
+    emprestimos.forEach(e => {
+      const devedor = getDevedor(e.devedor_id);
+      const nome = devedor ? devedor.nome : 'devedor';
+      (e.parcelas || []).forEach(p => {
+        const falta = faltaCentavos(p);
+        if (!falta || !p.due_date) return;
+        const valor = fmtBRL(falta / 100).replace(/\u00a0/g, ' ');
+        const resumo = `Cobrar ${nome} — ${valor}`;
+        const detalhe = [
+          `Parcela ${p.numero}ª de ${e.descricao || 'empréstimo'} — ${valor}`,
+          faltaCentavos(p) < Math.round((Number(p.amount) || 0) * 100)
+            ? `Parcela de ${fmtBRL(p.amount).replace(/\u00a0/g, ' ')} com parte já recebida.`
+            : '',
+          'Lembrete criado pelo Controle de Empréstimos.'
+        ].filter(Boolean).join('\n');
+
+        linhas.push(
+          'BEGIN:VEVENT',
+          `UID:emprestimo-${e.id}-parcela-${p.numero}@controle-emprestimos`,
+          `DTSTAMP:${stamp}`,
+          `DTSTART;VALUE=DATE:${icsData(p.due_date)}`,
+          `DTEND;VALUE=DATE:${icsData(p.due_date, 1)}`,
+          `SUMMARY:${icsTexto(resumo)}`,
+          `DESCRIPTION:${icsTexto(detalhe)}`,
+          'TRANSP:TRANSPARENT',
+          'BEGIN:VALARM',
+          // Evento de dia inteiro começa à meia-noite: +9h avisa às 9h.
+          'TRIGGER:PT9H',
+          'ACTION:DISPLAY',
+          `DESCRIPTION:${icsTexto(resumo)}`,
+          'END:VALARM',
+          'END:VEVENT'
+        );
+        eventos++;
+      });
+    });
+
+    linhas.push('END:VCALENDAR');
+    return { texto: linhas.map(icsDobrar).join('\r\n') + '\r\n', eventos };
+  }
+
+  function adicionarAoCalendario(emprestimoId) {
+    const { texto, eventos } = gerarICS(emprestimoId);
+    if (!eventos) {
+      toast('Não há parcelas em aberto para adicionar ao calendário.', 'warning');
+      return;
+    }
+
+    const [y, m, d] = todayStr().split('-');
+    const blob = new Blob([texto], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vencimentos_${d}${m}${y}.ics`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    toast(`${eventos} ${eventos === 1 ? 'vencimento' : 'vencimentos'} no arquivo. Abra para salvar no calendário.`, 'success');
+  }
+
   function downloadBackup() {
     const data = JSON.stringify(db, null, 2);
     const blob = new Blob([data], { type: 'application/json' });
@@ -3462,6 +3593,8 @@ const App = (() => {
     abrirRecibo,
     abrirWhatsAppRecibo,
     getReciboMensagem,
+    gerarICS,
+    adicionarAoCalendario,
     abrirMensagens,
     editarMensagens,
     salvarMensagens,
