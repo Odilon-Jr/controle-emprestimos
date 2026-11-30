@@ -24,7 +24,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v32';
+  const APP_VERSAO = 'v33';
   // Lixeira: o que é excluído fica aqui por 7 dias e pode ser restaurado.
   const LIXEIRA_DIAS = 7;
   const LIXEIRA_MAX = 20;
@@ -785,6 +785,29 @@ const App = (() => {
   //    vencimento; o que já venceu fica na linha "Em atraso";
   //  - realista ("atrasados rolam"): o que já venceu entra no mês atual, que é
   //    quando dá para esperar o dinheiro de quem está devendo.
+  // Caixa do mês: o que entrou de verdade, pela data em que o dinheiro chegou
+  // (não pela data de vencimento). Parcela antiga, paga antes dos recebimentos
+  // parciais existirem e sem `pagamentos`, conta pelo `paid_date`. Fica em
+  // cartão separado: a previsão soma o que ainda falta receber, então misturar
+  // recebido com previsto estragaria as colunas e os totais.
+  function recebidoNoMes(mes) {
+    const alvo = mes || monthStr();
+    let centavos = 0;
+    db.emprestimos.forEach(e => (e.parcelas || []).forEach(p => {
+      const lista = Array.isArray(p.pagamentos) ? p.pagamentos : [];
+      if (lista.length) {
+        lista.forEach(r => {
+          if (String(isoDeTs(r && r.ts)).slice(0, 7) === alvo) centavos += Number(r && r.centavos) || 0;
+        });
+        return;
+      }
+      if (p.pago && p.paid_date && String(p.paid_date).slice(0, 7) === alvo) {
+        centavos += Math.round((Number(p.amount) || 0) * 100);
+      }
+    }));
+    return centavos;
+  }
+
   function previsaoRecebimento() {
     const hoje = todayStr();
     const mesAtual = monthStr();
@@ -831,7 +854,8 @@ const App = (() => {
       atraso: porChave['atraso'].otimista,
       esteMesOtimista: porChave[mesAtual].otimista,
       esteMesRealista: porChave[mesAtual].realista,
-      proximoMes: porChave[meses[1]].otimista
+      proximoMes: porChave[meses[1]].otimista,
+      recebidoEsteMes: recebidoNoMes(mesAtual)
     };
   }
 
@@ -842,7 +866,7 @@ const App = (() => {
       return `
         <div class="mt-4">
           <h4 class="mb-3">Previsão de recebimento</h4>
-          <p class="text-muted mb-0">Nenhuma parcela em aberto — não há o que prever.</p>
+          <p class="text-muted mb-0">Nenhuma parcela em aberto — não há o que prever.${prev.recebidoEsteMes > 0 ? ` Recebido este mês: ${fmtBRL(prev.recebidoEsteMes / 100)}.` : ''}</p>
         </div>
       `;
     }
@@ -850,6 +874,7 @@ const App = (() => {
     // A linha "Em atraso" não é um mês: é uma soma única do que venceu antes de
     // hoje, então ocupa as duas colunas em vez de repetir o valor (e um R$ 0,00)
     // nos dois cenários.
+    const mesLabelAtual = (prev.linhas.find(l => l.atual) || {}).label || '';
     const linhasHtml = prev.linhas
       .filter(l => l.atraso ? l.otimista > 0 : true)
       .map(l => l.atraso ? `
@@ -869,22 +894,28 @@ const App = (() => {
       <div class="mt-4">
         <h4 class="mb-3">Previsão de recebimento</h4>
         <div class="row g-3 mb-3">
-          <div class="col-md-4">
+          <div class="col-md-3">
             <div class="stat-card stat-warning">
               <div class="stat-label">Em atraso</div>
               <div class="stat-value">${fmtBRL(prev.atraso)}</div>
             </div>
           </div>
-          <div class="col-md-4">
+          <div class="col-md-3">
             <div class="stat-card stat-success">
               <div class="stat-label">Este mês (com o atraso)</div>
               <div class="stat-value">${fmtBRL(prev.esteMesRealista)}</div>
             </div>
           </div>
-          <div class="col-md-4">
+          <div class="col-md-3">
             <div class="stat-card stat-info">
               <div class="stat-label">Próximo mês</div>
               <div class="stat-value">${fmtBRL(prev.proximoMes)}</div>
+            </div>
+          </div>
+          <div class="col-md-3">
+            <div class="stat-card stat-success">
+              <div class="stat-label">Recebido em ${mesLabelAtual}</div>
+              <div class="stat-value">${fmtBRL(prev.recebidoEsteMes / 100)}</div>
             </div>
           </div>
         </div>
@@ -908,6 +939,8 @@ const App = (() => {
           </table>
         </div>
         <p class="text-muted small mt-2 mb-0">
+          <strong>Recebido em ${mesLabelAtual}</strong>: o que entrou de verdade neste mês, pela data do recebimento — é caixa, não previsão, por isso não entra nas colunas abaixo.</p>
+        <p class="text-muted small mt-1 mb-0">
           <strong>Em atraso</strong>: soma única de tudo que venceu antes de hoje e ainda não foi recebido (inclui os dias já vencidos deste mês).
           <strong>Tudo em dia</strong>: cada parcela no mês do próprio vencimento, e o que já venceu na linha "Em atraso".
           <strong>Atrasados rolam</strong>: o que já venceu entra no mês atual, porque é quando dá para esperar o dinheiro.
