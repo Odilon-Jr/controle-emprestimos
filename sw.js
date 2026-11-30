@@ -1,7 +1,7 @@
 // Service worker — cacheia o app para abrir offline e permitir instalação (PWA).
 // Não toca em dados: o banco fica no localStorage do navegador.
 
-const VERSAO = 'v29';
+const VERSAO = 'v30';
 const CACHE_APP = `emprestimos-app-${VERSAO}`;
 const CACHE_EXTRA = 'emprestimos-runtime';
 

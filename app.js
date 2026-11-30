@@ -24,10 +24,13 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v29';
+  const APP_VERSAO = 'v30';
   // Lixeira: o que é excluído fica aqui por 7 dias e pode ser restaurado.
   const LIXEIRA_DIAS = 7;
   const LIXEIRA_MAX = 20;
+  // Previsão de recebimento: quantos meses (o atual + os seguintes) o
+  // dashboard mostra no fluxo de caixa.
+  const MESES_PREVISAO = 6;
 
   // Textos que o app manda pro devedor. Ficam no banco (e no backup), então cada
   // um pode escrever com as próprias palavras; {variaveis} são trocadas na hora
@@ -688,6 +691,7 @@ const App = (() => {
           </div>
         </div>
       </div>
+      ${previsaoRecebimentoHtml()}
       ${ultimosEventosHtml()}
       <div class="mt-4">
         <h4 class="mb-3">Vencimentos em aberto</h4>
@@ -758,6 +762,136 @@ const App = (() => {
     });
     result.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
     return result;
+  }
+
+  // Fluxo de caixa: soma o que ainda falta de cada parcela em aberto pelo mês
+  // de vencimento. Dois cenários, porque o mês corrente muda de acordo com o
+  // que se assume do atraso:
+  //  - otimista ("tudo em dia"): cada parcela cai no mês do próprio
+  //    vencimento; o que já venceu fica na linha "Em atraso";
+  //  - realista ("atrasados rolam"): o que já venceu entra no mês atual, que é
+  //    quando dá para esperar o dinheiro de quem está devendo.
+  function previsaoRecebimento() {
+    const hoje = todayStr();
+    const mesAtual = monthStr();
+    const meses = [];
+    for (let i = 0; i < MESES_PREVISAO; i++) {
+      meses.push(addMonthsToDate(mesAtual + '-01', i).slice(0, 7));
+    }
+
+    const linhas = [{ chave: 'atraso', label: 'Em atraso', atraso: true, otimista: 0, realista: 0 }]
+      .concat(meses.map(m => ({
+        chave: m,
+        label: monthLabel(m),
+        atraso: false,
+        atual: m === mesAtual,
+        otimista: 0,
+        realista: 0
+      })));
+    const porChave = {};
+    linhas.forEach(l => { porChave[l.chave] = l; });
+
+    let fora = 0;
+    db.emprestimos.forEach(e => (e.parcelas || []).forEach(p => {
+      const falta = faltaCentavos(p) / 100;
+      if (falta <= 0) return;
+      const mes = String(p.due_date || '').slice(0, 7);
+      const atrasada = (p.due_date || '') < hoje;
+      const linhaOtimista = atrasada ? porChave['atraso'] : porChave[mes];
+      const linhaRealista = atrasada ? porChave[mesAtual] : porChave[mes];
+      if (linhaOtimista) linhaOtimista.otimista += falta;
+      if (linhaRealista) linhaRealista.realista += falta;
+      // Vencimento além da janela mostrada: entra só no aviso de rodapé.
+      if (!linhaOtimista && !linhaRealista) fora += falta;
+    }));
+
+    const totalOtimista = linhas.reduce((s, l) => s + l.otimista, 0);
+    const totalRealista = linhas.reduce((s, l) => s + l.realista, 0);
+
+    return {
+      linhas,
+      totalOtimista,
+      totalRealista,
+      fora,
+      ultimoMes: meses[meses.length - 1],
+      atraso: porChave['atraso'].otimista,
+      esteMesOtimista: porChave[mesAtual].otimista,
+      esteMesRealista: porChave[mesAtual].realista,
+      proximoMes: porChave[meses[1]].otimista
+    };
+  }
+
+  function previsaoRecebimentoHtml() {
+    const prev = previsaoRecebimento();
+
+    if (prev.totalOtimista <= 0 && prev.fora <= 0) {
+      return `
+        <div class="mt-4">
+          <h4 class="mb-3">Previsão de recebimento</h4>
+          <p class="text-muted mb-0">Nenhuma parcela em aberto — não há o que prever.</p>
+        </div>
+      `;
+    }
+
+    const linhasHtml = prev.linhas
+      .filter(l => l.atraso ? l.otimista > 0 : true)
+      .map(l => `
+        <tr class="${l.atual ? 'table-active' : ''}">
+          <td><strong>${l.atraso ? l.label : (l.atual ? `${l.label} (este mês)` : l.label)}</strong></td>
+          <td>${fmtBRL(l.otimista)}</td>
+          <td>${fmtBRL(l.realista)}</td>
+        </tr>
+      `).join('');
+
+    return `
+      <div class="mt-4">
+        <h4 class="mb-3">Previsão de recebimento</h4>
+        <div class="row g-3 mb-3">
+          <div class="col-md-4">
+            <div class="stat-card stat-warning">
+              <div class="stat-label">Em atraso</div>
+              <div class="stat-value">${fmtBRL(prev.atraso)}</div>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <div class="stat-card stat-success">
+              <div class="stat-label">Este mês (com o atraso)</div>
+              <div class="stat-value">${fmtBRL(prev.esteMesRealista)}</div>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <div class="stat-card stat-info">
+              <div class="stat-label">Próximo mês</div>
+              <div class="stat-value">${fmtBRL(prev.proximoMes)}</div>
+            </div>
+          </div>
+        </div>
+        <div class="table-container">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Mês</th>
+                <th>Tudo em dia</th>
+                <th>Atrasados rolam</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${linhasHtml}
+              <tr>
+                <td><strong>Total até ${monthLabel(prev.ultimoMes)}</strong></td>
+                <td><strong>${fmtBRL(prev.totalOtimista)}</strong></td>
+                <td><strong>${fmtBRL(prev.totalRealista)}</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="text-muted small mt-2 mb-0">
+          <strong>Tudo em dia</strong>: cada parcela no mês do próprio vencimento, e o que já venceu na linha "Em atraso".
+          <strong>Atrasados rolam</strong>: o que já venceu entra no mês atual, porque é quando dá para esperar o dinheiro.
+          ${prev.fora > 0 ? `Fora da previsão: ${fmtBRL(prev.fora)} vencendo depois de ${monthLabel(prev.ultimoMes)}.` : ''}
+        </p>
+      </div>
+    `;
   }
 
   // ============================================================
@@ -4179,6 +4313,7 @@ const App = (() => {
     getCobrancaDevedorMensagem,
     abrirCobrancaDevedor,
     abrirWhatsAppCobrancaDevedor,
+    previsaoRecebimento,
     getExtratoDevedor,
     getExtratoMensagem,
     abrirExtratoDevedor,
