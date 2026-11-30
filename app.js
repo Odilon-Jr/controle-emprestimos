@@ -24,7 +24,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v30';
+  const APP_VERSAO = 'v31';
   // Lixeira: o que é excluído fica aqui por 7 dias e pode ser restaurado.
   const LIXEIRA_DIAS = 7;
   const LIXEIRA_MAX = 20;
@@ -201,6 +201,7 @@ const App = (() => {
     emprestimo_restaurado: 'Empréstimo restaurado',
     parcela_baixada: 'Baixa na parcela',
     parcela_reaberta: 'Baixa desfeita',
+    acordo: 'Acordo com desconto',
     cobranca_gerada: 'Cobrança gerada',
     backup_restaurado: 'Backup restaurado'
   };
@@ -446,11 +447,24 @@ const App = (() => {
     return Math.max(0, total - recebidoCentavos(p));
   }
 
+  // Acordo: parcela encerrada por valor menor — `desconto` guarda o que foi
+  // perdoado ({ts, centavos}). Não é pagamento nem baixa: a parcela fica
+  // quitada, sai das Cobranças e o valor perdoado para de contar como dívida.
+  function descontoCentavos(p) {
+    if (!p || !p.desconto) return 0;
+    return Math.max(0, Math.round(Number(p.desconto.centavos) || 0));
+  }
+
+  // Tudo que deixou de ser cobrado numa parcela (baixa + desconto de acordo).
+  function perdoadoCentavos(p) {
+    return baixaCentavos(p) + descontoCentavos(p);
+  }
+
   function faltaCentavos(p) {
     // Baixada não tem falta: não é cobrada nem quitada — some dos totais.
     if (parcelaBaixada(p)) return 0;
     const total = Math.round((Number(p && p.amount) || 0) * 100);
-    return Math.max(0, total - recebidoCentavos(p));
+    return Math.max(0, total - recebidoCentavos(p) - descontoCentavos(p));
   }
 
   function parcelaQuitada(p) {
@@ -519,7 +533,7 @@ const App = (() => {
       emprestado += e.total || 0;
       (e.parcelas || []).forEach(p => {
         recebido += recebidoCentavos(p) / 100;
-        baixado += baixaCentavos(p) / 100;
+        baixado += perdoadoCentavos(p) / 100;
       });
     });
     return { emprestado, recebido, baixado, aberto: emprestado - recebido - baixado };
@@ -597,8 +611,8 @@ const App = (() => {
 
     const totalEmprestado = db.emprestimos.reduce((s, e) => s + (e.total || 0), 0);
     const totalRecebido = db.emprestimos.reduce((s, e) => s + (e.parcelas || []).reduce((a, p) => a + recebidoCentavos(p) / 100, 0), 0);
-    // Parcela baixada não é recebida nem está em aberto: fica fora das duas.
-    const totalBaixado = db.emprestimos.reduce((s, e) => s + (e.parcelas || []).reduce((a, p) => a + baixaCentavos(p) / 100, 0), 0);
+    // Parcela baixada ou perdoada em acordo não é recebida nem está em aberto.
+    const totalBaixado = db.emprestimos.reduce((s, e) => s + (e.parcelas || []).reduce((a, p) => a + perdoadoCentavos(p) / 100, 0), 0);
     const totalAberto = totalEmprestado - totalRecebido - totalBaixado;
 
     const vencidas = db.emprestimos.reduce((s, e) => {
@@ -1032,7 +1046,7 @@ const App = (() => {
         <dt class="col-sm-4">Total aberto</dt>
         <dd class="col-sm-8">${fmtBRL(balance.aberto)}</dd>
         ${balance.baixado > 0 ? `
-          <dt class="col-sm-4">Baixado</dt>
+          <dt class="col-sm-4">Perdoado</dt>
           <dd class="col-sm-8">${fmtBRL(balance.baixado)}</dd>
         ` : ''}
       </dl>
@@ -1270,6 +1284,7 @@ const App = (() => {
             ${esc(e.descricao || '—')}
             ${e.origem === 'assinatura' ? '<span class="badge badge-avencer">Assinatura</span>' : ''}
             ${(e.parcelas || []).some(parcelaBaixada) ? '<span class="badge badge-isento">Baixa</span>' : ''}
+            ${(e.parcelas || []).some(p => descontoCentavos(p) > 0) ? '<span class="badge badge-isento">Acordo</span>' : ''}
           </td>
           <td>${fmtDate(e.data)}</td>
           <td>${fmtBRL(e.total)}</td>
@@ -1373,6 +1388,18 @@ const App = (() => {
     showModal('Novo Empréstimo', body, buttons);
   }
 
+  // Situação de uma parcela na tabela do detalhe.
+  function badgeParcela(p) {
+    if (parcelaBaixada(p)) return '<span class="badge badge-isento">Baixada</span>';
+    if (parcelaQuitada(p)) {
+      return descontoCentavos(p) > 0
+        ? '<span class="badge badge-pago">Acordo</span>'
+        : '<span class="badge badge-pago">Sim</span>';
+    }
+    if (recebidoCentavos(p) > 0) return '<span class="badge badge-avencer">Parcial</span>';
+    return '<span class="badge badge-pendente">Não</span>';
+  }
+
   function abrirEmprestimo(devedorId, emprestimoId) {
     // Chamado com apenas o devedor (botão "+Empréstimo" em Devedores)
     if (emprestimoId === undefined) {
@@ -1384,19 +1411,21 @@ const App = (() => {
 
     const devedor = getDevedor(e.devedor_id);
     const parcelasBaixadas = (e.parcelas || []).filter(parcelaBaixada);
-    const parcelasPagas = (e.parcelas || []).filter(p => parcelaQuitada(p) && !parcelaBaixada(p));
+    const parcelasPagas = (e.parcelas || []).filter(p => parcelaQuitada(p) && !parcelaBaixada(p) && recebidoCentavos(p) > 0);
     const parcelasAbertas = (e.parcelas || []).filter(p => !parcelaQuitada(p));
-    const totalBaixado = parcelasBaixadas.reduce((s, p) => s + baixaCentavos(p) / 100, 0);
+    const totalPerdoado = (e.parcelas || []).reduce((s, p) => s + perdoadoCentavos(p) / 100, 0);
+    const nPerdoadas = (e.parcelas || []).filter(p => perdoadoCentavos(p) > 0).length;
 
     const body = `
       <p><strong>Devedor:</strong> ${devedor ? esc(devedor.nome) : '—'}</p>
       <p><strong>Descrição:</strong> ${esc(e.descricao || '—')}</p>
       <p><strong>Data:</strong> ${fmtDate(e.data)}</p>
       <p><strong>Total:</strong> ${fmtBRL(e.total)}</p>
-      ${parcelasBaixadas.length ? `
-        <p><strong>Baixado (não cobrado):</strong> ${fmtBRL(totalBaixado)} em ${parcelasBaixadas.length} parcela(s)</p>
+      ${nPerdoadas ? `
+        <p><strong>Perdoado (não cobrado):</strong> ${fmtBRL(totalPerdoado)} em ${nPerdoadas} parcela(s)
+        ${parcelasBaixadas.length ? ` <span class="small text-muted">(${parcelasBaixadas.length} baixada(s))</span>` : ''}</p>
       ` : ''}
-      <h5 class="mt-4">Parcelas quitadas: ${parcelasPagas.length} / ${parcelasPagas.length + parcelasAbertas.length}${parcelasBaixadas.length ? ` · ${parcelasBaixadas.length} baixada(s)` : ''}</h5>
+      <h5 class="mt-4">Parcelas quitadas: ${parcelasPagas.length} / ${parcelasPagas.length + parcelasAbertas.length}${nPerdoadas ? ` · ${nPerdoadas} fora da cobrança` : ''}</h5>
       <table class="table mt-2">
         <thead>
           <tr>
@@ -1412,9 +1441,9 @@ const App = (() => {
           ${(e.parcelas || []).map(p => `
             <tr>
               <td>${p.numero}ª</td>
-              <td>${fmtBRL(p.amount)}${parcelaBaixada(p) ? ' <span class="small text-muted">(baixada)</span>' : ''}${recebidoCentavos(p) > 0 && !parcelaQuitada(p) ? `<br><span class="badge badge-avencer">${fmtBRL(recebidoCentavos(p) / 100)} de ${fmtBRL(p.amount)}</span>` : ''}</td>
+              <td>${fmtBRL(p.amount)}${parcelaBaixada(p) ? ' <span class="small text-muted">(baixada)</span>' : ''}${descontoCentavos(p) > 0 ? ` <span class="small text-muted">(perdoado ${fmtBRL(descontoCentavos(p) / 100)})</span>` : ''}${recebidoCentavos(p) > 0 && !parcelaQuitada(p) ? `<br><span class="badge badge-avencer">${fmtBRL(recebidoCentavos(p) / 100)} de ${fmtBRL(p.amount)}</span>` : ''}</td>
               <td>${getVencimentoEmTexto(p)}</td>
-              <td>${parcelaBaixada(p) ? '<span class="badge badge-isento">Baixada</span>' : (parcelaQuitada(p) ? '<span class="badge badge-pago">Sim</span>' : (recebidoCentavos(p) > 0 ? '<span class="badge badge-avencer">Parcial</span>' : '<span class="badge badge-pendente">Não</span>'))}</td>
+              <td>${badgeParcela(p)}</td>
               <td>${p.paid_date ? fmtDate(p.paid_date) : '—'}</td>
               <td>
                 ${!parcelaQuitada(p) ? `
@@ -1428,8 +1457,8 @@ const App = (() => {
                     <i class="bi bi-slash-circle me-1"></i>Baixar
                   </button>
                 ` : ''}
-                ${parcelaBaixada(p) ? `
-                  <button class="btn btn-sm btn-outline" onclick="App.reabrirParcela(${e.id}, ${p.numero})" title="Voltar a cobrar esta parcela">
+                ${(parcelaBaixada(p) || descontoCentavos(p) > 0) ? `
+                  <button class="btn btn-sm btn-outline" onclick="App.reabrirParcela(${e.id}, ${p.numero})" title="Voltar a cobrar o que foi baixado/perdoado">
                     <i class="bi bi-arrow-up-circle me-1"></i>Reabrir
                   </button>
                 ` : ''}
@@ -1448,6 +1477,9 @@ const App = (() => {
       </table>
       ${parcelasAbertas.length ? `
         <div class="d-flex justify-content-end gap-2 mt-3 flex-wrap">
+          <button class="btn btn-outline" onclick="App.abrirAcordo(${e.id})" title="Receber um valor menor e perdoar o resto — encerra o empréstimo">
+            <i class="bi bi-handshake me-1"></i>Quitar com desconto
+          </button>
           <button class="btn btn-outline" onclick="App.baixarParcelasEmAberto(${e.id})" title="Deixar de cobrar todas as parcelas em aberto">
             <i class="bi bi-slash-circle me-1"></i>Baixar as ${parcelasAbertas.length} em aberto
           </button>
@@ -1556,14 +1588,17 @@ const App = (() => {
     abrirEmprestimo(e.devedor_id, e.id);
   }
 
+  // Reabrir serve para a baixa e também para o desconto de acordo: o que foi
+  // perdoado volta a ser cobrado (os pagamentos já recebidos ficam).
   function reabrirParcela(emprestimoId, parcelaNumero) {
     const e = getEmprestimo(emprestimoId);
     if (!e) return;
     const p = (e.parcelas || []).find(x => x.numero === parcelaNumero);
-    if (!p || !parcelaBaixada(p)) return;
+    if (!p || (!parcelaBaixada(p) && !descontoCentavos(p))) return;
 
     delete p.baixada;
     delete p.baixada_em;
+    delete p.desconto;
     sincronizarParcela(p);
     registrarEvento('parcela_reaberta', {
       devedor_id: e.devedor_id,
@@ -1573,6 +1608,144 @@ const App = (() => {
     save();
     toast(`Parcela ${p.numero}ª voltou a ser cobrada.`, 'warning');
     abrirEmprestimo(e.devedor_id, e.id);
+  }
+
+  // ============================================================
+  // Quitar com desconto (acordo)
+  // ============================================================
+  // Caso real: a dívida é de R$ 500, a pessoa paga R$ 400 e combina que está
+  // encerrado. Antes só dava para registrar os 400 (o resto ficava em aberto
+  // para sempre) ou editar o banco na mão. Aqui o valor recebido é distribuído
+  // nas parcelas em aberto (mais antigas primeiro) e o que sobrar em cada uma
+  // vira `desconto` — sai do saldo e das Cobranças sem apagar o histórico.
+  function totalEmAberto(emprestimo) {
+    return getParcelasAbertas(emprestimo).reduce((s, p) => s + faltaCentavos(p), 0);
+  }
+
+  function valorDigitado(id) {
+    const campo = document.getElementById(id);
+    if (!campo) return NaN;
+    const v = parseFloat(String(campo.value).replace(',', '.'));
+    return isFinite(v) ? v : NaN;
+  }
+
+  function atualizarPreviaAcordo() {
+    const el = document.getElementById('acordoPrevia');
+    if (!el) return;
+    const aberto = Number(el.getAttribute('data-aberto')) || 0;
+    const valor = valorDigitado('acordoValor');
+    if (!isFinite(valor) || valor <= 0) {
+      el.textContent = 'Informe quanto vai receber para encerrar.';
+      return;
+    }
+    const centavos = Math.round(valor * 100);
+    if (centavos >= aberto) {
+      el.textContent = 'Esse valor quita tudo: registre o pagamento normal, sem desconto.';
+      return;
+    }
+    el.textContent = `Recebendo ${fmtBRL(centavos / 100).replace(/\u00a0/g, ' ')} agora, `
+      + `${fmtBRL((aberto - centavos) / 100).replace(/\u00a0/g, ' ')} serão perdoados e o empréstimo fica quitado.`;
+  }
+
+  function abrirAcordo(emprestimoId) {
+    const e = getEmprestimo(emprestimoId);
+    if (!e) return;
+    const aberto = totalEmAberto(e);
+    if (!aberto) {
+      toast('Não há parcela em aberto neste empréstimo.', 'warning');
+      return;
+    }
+    const devedor = getDevedor(e.devedor_id);
+    const body = `
+      <p><strong>Devedor:</strong> ${devedor ? esc(devedor.nome) : '—'}</p>
+      <p><strong>Em aberto:</strong> ${fmtBRL(aberto / 100)}</p>
+      <div class="form-group">
+        <label for="acordoValor">Quanto vai receber para encerrar (R$) *</label>
+        <input type="number" id="acordoValor" class="form-control" step="0.01" min="0.01" max="${((aberto - 1) / 100).toFixed(2)}" value="${(aberto / 100).toFixed(2)}" oninput="App.atualizarPreviaAcordo()" required>
+      </div>
+      <div class="form-group">
+        <label for="acordoData">Quando o dinheiro chegou *</label>
+        <input type="date" id="acordoData" class="form-control" max="${todayStr()}" value="${todayStr()}" required>
+      </div>
+      <div id="acordoPrevia" class="alert alert-info small mb-0" data-aberto="${aberto}"></div>
+      <p class="text-muted small mt-2 mb-0">
+        O que faltar vira desconto: as parcelas ficam quitadas, saem das Cobranças e do saldo, mas o
+        valor perdoado continua visível no empréstimo e no Histórico. Dá para reabrir uma parcela no
+        detalhe do empréstimo se o acordo não fechar.
+      </p>
+    `;
+    abrirDepoisDoModalAtual(() => {
+      showModal('Quitar com desconto', body, [
+        { label: 'Fechar acordo', class: 'btn-success', onclick: `App.confirmarAcordo(${e.id})` },
+        { label: 'Cancelar', class: 'btn-outline', onclick: 'App.closeModal()' }
+      ]);
+      atualizarPreviaAcordo();
+    });
+  }
+
+  function confirmarAcordo(emprestimoId) {
+    const e = getEmprestimo(emprestimoId);
+    if (!e) return;
+    const aberto = totalEmAberto(e);
+    if (!aberto) {
+      closeModal();
+      toast('Não há parcela em aberto neste empréstimo.', 'warning');
+      return;
+    }
+    const valor = valorDigitado('acordoValor');
+    if (!isFinite(valor) || valor <= 0) {
+      toast('Informe um valor maior que zero.', 'danger');
+      return;
+    }
+    const centavos = Math.round(valor * 100);
+    if (centavos >= aberto) {
+      toast('Para quitar pelo valor cheio, registre o pagamento normal (sem desconto).', 'warning');
+      return;
+    }
+    const campoData = document.getElementById('acordoData');
+    const dataIso = campoData ? String(campoData.value || '') : todayStr();
+    if (!dataIsoValida(dataIso)) {
+      toast('Informe a data em que o dinheiro chegou.', 'danger');
+      return;
+    }
+    if (dataIso > todayStr()) {
+      toast('A data do recebimento não pode ser no futuro.', 'danger');
+      return;
+    }
+
+    const ts = tsDeDataIso(dataIso);
+    let restante = centavos;
+    const abertas = getParcelasAbertas(e);
+    abertas.forEach(p => {
+      const falta = faltaCentavos(p);
+      const aplicado = Math.min(falta, restante);
+      if (aplicado > 0) {
+        if (!Array.isArray(p.pagamentos)) p.pagamentos = [];
+        p.pagamentos.push({ ts, centavos: aplicado });
+        restante -= aplicado;
+      }
+      const sobra = falta - aplicado;
+      if (sobra > 0) p.desconto = { ts, centavos: sobra };
+      sincronizarParcela(p);
+    });
+
+    const perdoado = aberto - centavos;
+    const devedor = getDevedor(e.devedor_id);
+    registrarEvento('acordo', {
+      devedor_id: e.devedor_id,
+      emprestimo_id: e.id,
+      detalhe: `${devedor ? devedor.nome : '—'} — ${e.descricao || '—'} — recebido ${fmtBRL(centavos / 100)}, perdoado ${fmtBRL(perdoado / 100)} (${abertas.length} parcela(s))`
+        + (dataIso === todayStr() ? '' : ` — recebido em ${fmtDate(dataIso)}`)
+    });
+
+    // Assinatura: com tudo quitado, a próxima cobrança entra na hora.
+    const geradas = e.origem === 'assinatura' ? gerarCobrancasAssinatura() : 0;
+
+    save();
+    closeModal();
+    renderizarPaginaAtual();
+    toast(`Acordo fechado: ${fmtBRL(centavos / 100)} recebidos, ${fmtBRL(perdoado / 100)} perdoados.`
+      + (geradas ? ' A próxima cobrança da assinatura já foi lançada.' : ''), 'success');
   }
 
   function abrirEditarEmprestimo(id) {
@@ -2848,9 +3021,11 @@ const App = (() => {
     const descricao = e.descricao || 'empréstimo';
     const falta = faltaCentavos(p) / 100;
     const aberto = (e.parcelas || []).reduce((s, x) => s + faltaCentavos(x) / 100, 0);
+    const desconto = descontoCentavos(p);
     const referencia = falta > 0
       ? `referente a um abatimento da ${p.numero}ª parcela de ${descricao} (faltam ${fmtBRL(falta).replace(/\u00a0/g, ' ')} dessa parcela)`
-      : `referente à ${p.numero}ª parcela de ${descricao}`;
+      : `referente à ${p.numero}ª parcela de ${descricao}`
+        + (desconto > 0 ? ` (acordo: ${fmtBRL(desconto / 100).replace(/\u00a0/g, ' ')} perdoados)` : '');
     const saldoTexto = fmtBRL(aberto).replace(/\u00a0/g, ' ');
     const modelos = getModelos();
 
@@ -3596,12 +3771,17 @@ const App = (() => {
     const lista = Array.isArray(p.pagamentos) ? p.pagamentos : [];
     const ultimo = lista[lista.length - 1];
     const valor = ultimo ? Number(ultimo.centavos) || 0 : recebido;
+    const tinhaDesconto = descontoCentavos(p) > 0;
     const aviso = lista.length > 1
       ? `Desfazer o último recebimento (${fmtBRL(valor / 100)}) da ${p.numero}ª parcela? Ela volta a ficar parcial.`
       : `Desfazer o pagamento de ${fmtBRL(valor / 100)} da ${p.numero}ª parcela?`;
-    if (!confirm(aviso)) return;
+    if (!confirm(tinhaDesconto ? `${aviso} O desconto do acordo nesta parcela também será desfeito.` : aviso)) return;
 
     if (lista.length) p.pagamentos.pop();
+    // O desconto existe para fechar a parcela junto com o recebimento: desfazer
+    // o pagamento devolve a cobrança cheia, senão a parcela ficaria "quitada"
+    // por um acordo que na prática não aconteceu.
+    if (tinhaDesconto) delete p.desconto;
     p.pago = false;
     p.paid_date = null;
     sincronizarParcela(p);
@@ -3611,10 +3791,11 @@ const App = (() => {
       devedor_id: e.devedor_id,
       emprestimo_id: e.id,
       detalhe: `${devedor ? devedor.nome : '—'} — ${p.numero}ª parcela — ${fmtBRL(valor / 100)} desfeito`
+        + (tinhaDesconto ? ' (desconto do acordo desfeito)' : '')
     });
 
     save();
-    toast('Pagamento desfeito.', 'warning');
+    toast(tinhaDesconto ? 'Pagamento e desconto do acordo desfeitos.' : 'Pagamento desfeito.', 'warning');
     renderizarPaginaAtual();
   }
 
@@ -4337,6 +4518,12 @@ const App = (() => {
     baixarParcelasEmAberto,
     confirmarBaixaRestantes,
     reabrirParcela,
+    abrirAcordo,
+    confirmarAcordo,
+    atualizarPreviaAcordo,
+    totalEmAberto,
+    descontoCentavos,
+    perdoadoCentavos,
     voltarAoEmprestimo,
     itensLixeira,
     restaurarLixeira,
