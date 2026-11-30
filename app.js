@@ -11,6 +11,7 @@ const DEFAULT_DB = {
 
 const App = (() => {
   let db;
+  let toastTimer = null;
 
   // Rede de segurança local: a cada save guardamos a versão anterior do banco.
   // Protege contra edição/exclusão por engano — NÃO protege contra limpar os
@@ -23,7 +24,10 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v27';
+  const APP_VERSAO = 'v28';
+  // Lixeira: o que é excluído fica aqui por 7 dias e pode ser restaurado.
+  const LIXEIRA_DIAS = 7;
+  const LIXEIRA_MAX = 20;
 
   // Textos que o app manda pro devedor. Ficam no banco (e no backup), então cada
   // um pode escrever com as próprias palavras; {variaveis} são trocadas na hora
@@ -137,7 +141,7 @@ const App = (() => {
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       throw new Error('Formato de backup inválido.');
     }
-    if (!data._seq) data._seq = { devedores: 0, emprestimos: 0, assinaturas: 0 };
+    if (!data._seq) data._seq = { devedores: 0, emprestimos: 0, assinaturas: 0, lixeira: 0 };
     if (!Array.isArray(data.devedores)) data.devedores = [];
     if (!Array.isArray(data.emprestimos)) data.emprestimos = [];
     // Backups antigos não têm assinaturas: a lista nasce vazia sem migração.
@@ -149,6 +153,12 @@ const App = (() => {
     });
     // Histórico de eventos: backup antigo abre com a linha do tempo vazia.
     if (!Array.isArray(data.eventos)) data.eventos = [];
+    // Lixeira: exclusões dos últimos dias, restauráveis. O que passou do prazo
+    // é descartado na leitura, então não precisa de rotina de limpeza.
+    if (!Array.isArray(data.lixeira)) data.lixeira = [];
+    const limiteLixeira = Date.now() - LIXEIRA_DIAS * 86400000;
+    data.lixeira = data.lixeira.filter(x => x && typeof x.ts === 'number' && x.ts >= limiteLixeira
+      && x.item && (x.tipo === 'devedor' || x.tipo === 'emprestimo'));
     // Modelos de mensagem: backup antigo (ou campo faltando) abre com o padrão.
     if (!data.mensagens || typeof data.mensagens !== 'object' || Array.isArray(data.mensagens)) data.mensagens = {};
     Object.keys(MODELOS_PADRAO).forEach(k => {
@@ -159,6 +169,7 @@ const App = (() => {
     data._seq.devedores = Math.max(Number(data._seq.devedores) || 0, maiorId(data.devedores));
     data._seq.emprestimos = Math.max(Number(data._seq.emprestimos) || 0, maiorId(data.emprestimos));
     data._seq.assinaturas = Math.max(Number(data._seq.assinaturas) || 0, maiorId(data.assinaturas));
+    data._seq.lixeira = Math.max(Number(data._seq.lixeira) || 0, maiorId(data.lixeira));
     return data;
   }
 
@@ -183,6 +194,8 @@ const App = (() => {
     assinatura_criada: 'Assinatura criada',
     assinatura_editada: 'Assinatura editada',
     assinatura_excluida: 'Assinatura excluída',
+    devedor_restaurado: 'Devedor restaurado',
+    emprestimo_restaurado: 'Empréstimo restaurado',
     cobranca_gerada: 'Cobrança gerada',
     backup_restaurado: 'Backup restaurado'
   };
@@ -970,16 +983,94 @@ const App = (() => {
     navigateTo('devedores');
   }
 
+  // ============================================================
+  // Lixeira (desfazer exclusão)
+  // ============================================================
+  // Excluir por engano é o pior tipo de perda: a que o dono causou sozinho.
+  // O item sai da tela na hora, mas fica guardado aqui por LIXEIRA_DIAS dias,
+  // com "Desfazer" no aviso e um card na tela Backup.
+  function itensLixeira() {
+    if (!db || !Array.isArray(db.lixeira)) return [];
+    return db.lixeira.slice().sort((a, b) => b.ts - a.ts);
+  }
+
+  function guardarNaLixeira(tipo, item) {
+    if (!Array.isArray(db.lixeira)) db.lixeira = [];
+    const entrada = {
+      id: nextId('lixeira'),
+      ts: Date.now(),
+      tipo,
+      // Cópia: o item sai das listas, mas a lixeira precisa dele inteiro.
+      item: JSON.parse(JSON.stringify(item))
+    };
+    db.lixeira.push(entrada);
+    // Teto: a lixeira não pode crescer para sempre no localStorage.
+    if (db.lixeira.length > LIXEIRA_MAX) db.lixeira = db.lixeira.slice(-LIXEIRA_MAX);
+    return entrada;
+  }
+
+  function diasRestantesLixeira(entrada) {
+    const idade = Math.floor((Date.now() - entrada.ts) / 86400000);
+    return Math.max(0, LIXEIRA_DIAS - idade);
+  }
+
+  function descricaoLixeira(entrada) {
+    if (entrada.tipo === 'devedor') return entrada.item.nome || '—';
+    const dono = getDevedor(entrada.item.devedor_id);
+    return `${entrada.item.descricao || '—'} — ${fmtBRL(entrada.item.total)} (${dono ? dono.nome : 'devedor excluído'})`;
+  }
+
+  function restaurarLixeira(id) {
+    const entrada = (db.lixeira || []).find(x => x.id === id);
+    if (!entrada) {
+      toast('Este item não está mais na lixeira.', 'danger');
+      return;
+    }
+
+    const copia = entrada.item;
+
+    if (entrada.tipo === 'devedor') {
+      // O id pode ter sido usado por outro cadastro depois da exclusão.
+      if (db.devedores.some(x => x.id === copia.id)) copia.id = nextId('devedores');
+      db._seq.devedores = Math.max(db._seq.devedores || 0, copia.id);
+      db.devedores.push(copia);
+      registrarEvento('devedor_restaurado', { devedor_id: copia.id, detalhe: copia.nome });
+      db.lixeira = db.lixeira.filter(x => x.id !== id);
+      save();
+      toast('Devedor restaurado.', 'success');
+      navigateTo('devedores');
+      return;
+    }
+
+    if (!getDevedor(copia.devedor_id)) {
+      toast('O devedor deste empréstimo também foi excluído. Restaure o devedor primeiro.', 'danger');
+      return;
+    }
+    if (db.emprestimos.some(x => x.id === copia.id)) copia.id = nextId('emprestimos');
+    db._seq.emprestimos = Math.max(db._seq.emprestimos || 0, copia.id);
+    db.emprestimos.push(copia);
+    registrarEvento('emprestimo_restaurado', {
+      devedor_id: copia.devedor_id,
+      emprestimo_id: copia.id,
+      detalhe: `${copia.descricao || '—'} — ${fmtBRL(copia.total)}`
+    });
+    db.lixeira = db.lixeira.filter(x => x.id !== id);
+    save();
+    toast('Empréstimo restaurado.', 'success');
+    navigateTo('emprestimos');
+  }
+
   function excluirDevedor(id) {
     const d = getDevedor(id);
     if (!d) return;
 
     if (!confirm(`Excluir o devedor "${d.nome}"?\n\nIsso não apaga os empréstimos associados.`)) return;
 
+    const entrada = guardarNaLixeira('devedor', d);
     db.devedores = db.devedores.filter(x => x.id !== id);
     registrarEvento('devedor_excluido', { devedor_id: id, detalhe: d.nome });
     save();
-    toast('Devedor excluído.', 'success');
+    toastDesfazer(`Devedor excluído: ${d.nome}`, entrada.id);
     navigateTo('devedores');
   }
 
@@ -1371,11 +1462,12 @@ const App = (() => {
     const pagas = (e.parcelas || []).filter(p => recebidoCentavos(p) > 0).length;
     if (!confirm(`Excluir o empréstimo "${e.descricao || '—'}" (${totalParcelas} parcela(s), ${pagas} com pagamento)?\n\nAs parcelas em aberto somem junto.`)) return;
 
+    const entrada = guardarNaLixeira('emprestimo', e);
     db.emprestimos = db.emprestimos.filter(x => x.id !== id);
     registrarEvento('emprestimo_excluido', { devedor_id: e.devedor_id, emprestimo_id: id, detalhe: `${e.descricao || '—'} — ${fmtBRL(e.total)}` });
     save();
     closeModal();
-    toast('Empréstimo excluído.', 'success');
+    toastDesfazer(`Empréstimo excluído: ${e.descricao || '—'}`, entrada.id);
     navigateTo('emprestimos');
   }
 
@@ -3470,6 +3562,40 @@ const App = (() => {
       </div>
 
       <div class="table-container mt-3">
+        <h4 class="mb-3"><i class="bi bi-trash3 me-2"></i>Lixeira</h4>
+        <p class="mb-3">
+          O que você excluir fica aqui por ${LIXEIRA_DIAS} dias, para restaurar se foi engano.
+          Depois disso o item some de vez; para voltar mais atrás, use as versões anteriores, acima.
+        </p>
+        ${itensLixeira().length ? `
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Tipo</th>
+                <th>Item</th>
+                <th>Excluído</th>
+                <th>Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${itensLixeira().map(x => `
+                <tr>
+                  <td>${x.tipo === 'devedor' ? 'Devedor' : 'Empréstimo'}</td>
+                  <td>${esc(descricaoLixeira(x))}</td>
+                  <td>${fmtDataHora(x.ts)} <span class="small text-muted">(${diasRestantesLixeira(x)} dia(s))</span></td>
+                  <td>
+                    <button class="btn btn-sm btn-outline" onclick="App.restaurarLixeira(${x.id})" title="Restaurar este item">
+                      <i class="bi bi-arrow-counterclockwise me-1"></i>Restaurar
+                    </button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        ` : '<p class="mb-0 text-muted">Vazia — nada excluído nos últimos dias.</p>'}
+      </div>
+
+      <div class="table-container mt-3">
         <h4 class="mb-3"><i class="bi bi-telegram me-2"></i>Lembretes no Telegram</h4>          <p class="mb-3">
           O bot manda o lembrete de cobrança para <strong>você</strong>, e você repassa ao devedor.
           Crie um bot falando com o <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a>,
@@ -3821,19 +3947,47 @@ const App = (() => {
     if (instance) instance.hide();
   }
 
-  function toast(msg, type = 'success') {
+  // acao = { label, onclick }: um botão dentro do aviso (ex.: "Desfazer" após
+  // uma exclusão). Sem ação, o aviso é só texto, como sempre foi.
+  function toast(msg, type = 'success', acao = null) {
     const toastEl = document.getElementById('appToast');
     if (!toastEl) return;
 
     const body = toastEl.querySelector('.toast-body');
     const icon = toastEl.querySelector('#toastIcon');
 
-    if (body) body.textContent = msg;
+    // O mesmo toast é reaproveitado: limpa o botão da vez anterior.
+    if (body) {
+      body.textContent = msg;
+      if (acao && acao.label && typeof acao.onclick === 'function') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-sm btn-outline ms-2';
+        btn.textContent = acao.label;
+        btn.onclick = () => {
+          const inst = bootstrap.Toast.getInstance(toastEl);
+          if (inst) inst.hide();
+          acao.onclick();
+        };
+        body.appendChild(btn);
+      }
+    }
     if (icon) {
       icon.className = `bi bi-${type === 'success' ? 'check-circle-fill' : type === 'danger' ? 'exclamation-triangle-fill' : 'info-circle-fill'} me-2`;
     }
 
-    bootstrap.Toast.getOrCreateInstance(toastEl, { autohide: true, delay: 3000 }).show();
+    // O autohide do Bootstrap fica desligado e o tempo é controlado aqui: o
+    // mesmo toast é reaproveitado, e getOrCreateInstance ignora uma
+    // configuração nova depois da primeira criação (o delay nunca mudaria).
+    // Com "Desfazer" o aviso fica 10s: tempo do dedo chegar ao botão.
+    const inst = bootstrap.Toast.getOrCreateInstance(toastEl, { autohide: false });
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => inst.hide(), acao ? 10000 : 3000);
+    inst.show();
+  }
+
+  function toastDesfazer(msg, entradaId) {
+    toast(msg, 'success', { label: 'Desfazer', onclick: () => restaurarLixeira(entradaId) });
   }
 
   return {
@@ -3886,6 +4040,8 @@ const App = (() => {
     copiarTexto,
     desfazerPagamento,
     salvarPagamento,
+    itensLixeira,
+    restaurarLixeira,
     enviarCobrancaAtrasados,
     renderHistorico,
     salvarTelegram,
