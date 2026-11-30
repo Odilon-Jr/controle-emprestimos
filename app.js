@@ -24,7 +24,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v34';
+  const APP_VERSAO = 'v35';
   // Lixeira: o que é excluído fica aqui por 7 dias e pode ser restaurado.
   const LIXEIRA_DIAS = 7;
   const LIXEIRA_MAX = 20;
@@ -4572,17 +4572,44 @@ const App = (() => {
     restoreBackup,
     showModal,
     closeModal,
-    toast
+    toast,
+
+    // ------------------------------------------------------------
+    // Gancho da suíte de regressão (`testes.html`): expõe os pedaços puros
+    // (cálculo de parcela, datas, backup, .ics) sem passar pela tela. O app
+    // normal não usa nada daqui; `definirBanco` troca o banco em memória para
+    // os testes montarem o cenário que quiserem.
+    // ------------------------------------------------------------
+    _testes: {
+      definirBanco(dados) {
+        db = normalizarDb(JSON.parse(JSON.stringify(dados || {})));
+        return db;
+      },
+      banco() { return db; },
+      versao: APP_VERSAO,
+      normalizarDb,
+      faltaCentavos, recebidoCentavos, baixaCentavos, descontoCentavos, perdoadoCentavos,
+      parcelaQuitada, parcelaBaixada, sincronizarParcela, totalEmAberto,
+      recebidoNoMes, getDevedorBalance, getCobrancasAbertasDevedor,
+      esc, fmtBRL, fmtDate, monthLabel, addMonthsToDate, somaDias, nomeArquivoBackup,
+      todayStr, monthStr, dataIsoValida, tsDeDataIso, isoDeTs, getVencimentoEmTexto,
+      normalizarFrequencia, vencimentoAssinatura, periodosParaGerar, proximoPeriodoAssinatura,
+      gerarICS, icsTexto, aplicarModelo, getModelos
+    }
   };
 })();
 
 // Exportar para o escopo global para que os onclick do HTML funcionem
-if (typeof window !== 'undefined') {
-  window.App = App;
+  if (typeof window !== 'undefined') {
+    window.App = App;
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => App.init());
-  } else {
-    App.init();
+    // `testes.html` abre a página com __SEM_INIT: sem tela para montar e sem
+    // gerar cobrança de assinatura — a suíte chama as funções direto.
+    if (!window.__SEM_INIT) {
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => App.init());
+      } else {
+        App.init();
+      }
+    }
   }
-}
