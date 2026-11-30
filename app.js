@@ -24,7 +24,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v31';
+  const APP_VERSAO = 'v32';
   // Lixeira: o que é excluído fica aqui por 7 dias e pode ser restaurado.
   const LIXEIRA_DIAS = 7;
   const LIXEIRA_MAX = 20;
@@ -847,11 +847,19 @@ const App = (() => {
       `;
     }
 
+    // A linha "Em atraso" não é um mês: é uma soma única do que venceu antes de
+    // hoje, então ocupa as duas colunas em vez de repetir o valor (e um R$ 0,00)
+    // nos dois cenários.
     const linhasHtml = prev.linhas
       .filter(l => l.atraso ? l.otimista > 0 : true)
-      .map(l => `
+      .map(l => l.atraso ? `
+        <tr>
+          <td><strong>${l.label}</strong></td>
+          <td colspan="2"><strong>${fmtBRL(l.otimista)}</strong></td>
+        </tr>
+      ` : `
         <tr class="${l.atual ? 'table-active' : ''}">
-          <td><strong>${l.atraso ? l.label : (l.atual ? `${l.label} (este mês)` : l.label)}</strong></td>
+          <td><strong>${l.atual ? `${l.label} (este mês)` : l.label}</strong></td>
           <td>${fmtBRL(l.otimista)}</td>
           <td>${fmtBRL(l.realista)}</td>
         </tr>
@@ -900,6 +908,7 @@ const App = (() => {
           </table>
         </div>
         <p class="text-muted small mt-2 mb-0">
+          <strong>Em atraso</strong>: soma única de tudo que venceu antes de hoje e ainda não foi recebido (inclui os dias já vencidos deste mês).
           <strong>Tudo em dia</strong>: cada parcela no mês do próprio vencimento, e o que já venceu na linha "Em atraso".
           <strong>Atrasados rolam</strong>: o que já venceu entra no mês atual, porque é quando dá para esperar o dinheiro.
           ${prev.fora > 0 ? `Fora da previsão: ${fmtBRL(prev.fora)} vencendo depois de ${monthLabel(prev.ultimoMes)}.` : ''}
