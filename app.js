@@ -24,7 +24,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v33';
+  const APP_VERSAO = 'v34';
   // Lixeira: o que é excluído fica aqui por 7 dias e pode ser restaurado.
   const LIXEIRA_DIAS = 7;
   const LIXEIRA_MAX = 20;
@@ -778,32 +778,22 @@ const App = (() => {
     return result;
   }
 
-  // Fluxo de caixa: soma o que ainda falta de cada parcela em aberto pelo mês
-  // de vencimento. Dois cenários, porque o mês corrente muda de acordo com o
-  // que se assume do atraso:
-  //  - otimista ("tudo em dia"): cada parcela cai no mês do próprio
-  //    vencimento; o que já venceu fica na linha "Em atraso";
-  //  - realista ("atrasados rolam"): o que já venceu entra no mês atual, que é
-  //    quando dá para esperar o dinheiro de quem está devendo.
-  // Caixa do mês: o que entrou de verdade, pela data em que o dinheiro chegou
-  // (não pela data de vencimento). Parcela antiga, paga antes dos recebimentos
-  // parciais existirem e sem `pagamentos`, conta pelo `paid_date`. Fica em
-  // cartão separado: a previsão soma o que ainda falta receber, então misturar
-  // recebido com previsto estragaria as colunas e os totais.
+  // Fluxo de caixa: cada parcela cai no mês do próprio VENCIMENTO (nunca no mês
+  // em que o dinheiro caiu), partida em três colunas que não se repetem:
+  //  - Previsto: ainda não venceu e não foi recebido;
+  //  - Recebido: o que já entrou dessa parcela;
+  //  - Atrasados: já venceu e ainda não foi recebido.
+  // A linha "Em atraso" junta os vencimentos ANTERIORES ao mês atual, senão
+  // eles não apareceriam em nenhuma linha da janela.
+  //
+  // Recebido contado pelo mês do vencimento (e não pela data do dinheiro), que
+  // é o que casa com a coluna. Parcela antiga, paga antes dos recebimentos
+  // parciais e sem `pagamentos`, conta pelo valor cheio (`recebidoCentavos`).
   function recebidoNoMes(mes) {
     const alvo = mes || monthStr();
     let centavos = 0;
     db.emprestimos.forEach(e => (e.parcelas || []).forEach(p => {
-      const lista = Array.isArray(p.pagamentos) ? p.pagamentos : [];
-      if (lista.length) {
-        lista.forEach(r => {
-          if (String(isoDeTs(r && r.ts)).slice(0, 7) === alvo) centavos += Number(r && r.centavos) || 0;
-        });
-        return;
-      }
-      if (p.pago && p.paid_date && String(p.paid_date).slice(0, 7) === alvo) {
-        centavos += Math.round((Number(p.amount) || 0) * 100);
-      }
+      if (String(p.due_date || '').slice(0, 7) === alvo) centavos += recebidoCentavos(p);
     }));
     return centavos;
   }
@@ -816,45 +806,46 @@ const App = (() => {
       meses.push(addMonthsToDate(mesAtual + '-01', i).slice(0, 7));
     }
 
-    const linhas = [{ chave: 'atraso', label: 'Em atraso', atraso: true, otimista: 0, realista: 0 }]
+    const linhas = [{ chave: 'atraso', label: 'Em atraso', atraso: true, previsto: 0, recebido: 0, atrasados: 0 }]
       .concat(meses.map(m => ({
         chave: m,
         label: monthLabel(m),
         atraso: false,
         atual: m === mesAtual,
-        otimista: 0,
-        realista: 0
+        previsto: 0,
+        recebido: 0,
+        atrasados: 0
       })));
     const porChave = {};
     linhas.forEach(l => { porChave[l.chave] = l; });
 
     let fora = 0;
     db.emprestimos.forEach(e => (e.parcelas || []).forEach(p => {
-      const falta = faltaCentavos(p) / 100;
-      if (falta <= 0) return;
       const mes = String(p.due_date || '').slice(0, 7);
-      const atrasada = (p.due_date || '') < hoje;
-      const linhaOtimista = atrasada ? porChave['atraso'] : porChave[mes];
-      const linhaRealista = atrasada ? porChave[mesAtual] : porChave[mes];
-      if (linhaOtimista) linhaOtimista.otimista += falta;
-      if (linhaRealista) linhaRealista.realista += falta;
+      const linha = porChave[mes] || porChave['atraso'];
+      const recebido = recebidoCentavos(p) / 100;
+      const falta = faltaCentavos(p) / 100;
+      if (recebido > 0) linha.recebido += recebido;
+      if (falta <= 0) return;
+      if ((p.due_date || '') < hoje) linha.atrasados += falta;
+      else if (porChave[mes]) linha.previsto += falta;
       // Vencimento além da janela mostrada: entra só no aviso de rodapé.
-      if (!linhaOtimista && !linhaRealista) fora += falta;
+      else fora += falta;
     }));
 
-    const totalOtimista = linhas.reduce((s, l) => s + l.otimista, 0);
-    const totalRealista = linhas.reduce((s, l) => s + l.realista, 0);
+    const soma = (campo) => linhas.reduce((s, l) => s + l[campo], 0);
+    const linhaDe = (m) => porChave[m] || { previsto: 0, recebido: 0, atrasados: 0 };
 
     return {
       linhas,
-      totalOtimista,
-      totalRealista,
+      totalPrevisto: soma('previsto'),
+      totalRecebido: soma('recebido'),
+      totalAtrasados: soma('atrasados'),
       fora,
       ultimoMes: meses[meses.length - 1],
-      atraso: porChave['atraso'].otimista,
-      esteMesOtimista: porChave[mesAtual].otimista,
-      esteMesRealista: porChave[mesAtual].realista,
-      proximoMes: porChave[meses[1]].otimista,
+      atraso: soma('atrasados'),
+      esteMes: linhaDe(mesAtual).previsto + linhaDe(mesAtual).atrasados,
+      proximoMes: linhaDe(meses[1]).previsto,
       recebidoEsteMes: recebidoNoMes(mesAtual)
     };
   }
@@ -862,7 +853,7 @@ const App = (() => {
   function previsaoRecebimentoHtml() {
     const prev = previsaoRecebimento();
 
-    if (prev.totalOtimista <= 0 && prev.fora <= 0) {
+    if (prev.totalPrevisto <= 0 && prev.totalAtrasados <= 0 && prev.fora <= 0) {
       return `
         <div class="mt-4">
           <h4 class="mb-3">Previsão de recebimento</h4>
@@ -871,22 +862,15 @@ const App = (() => {
       `;
     }
 
-    // A linha "Em atraso" não é um mês: é uma soma única do que venceu antes de
-    // hoje, então ocupa as duas colunas em vez de repetir o valor (e um R$ 0,00)
-    // nos dois cenários.
     const mesLabelAtual = (prev.linhas.find(l => l.atual) || {}).label || '';
     const linhasHtml = prev.linhas
-      .filter(l => l.atraso ? l.otimista > 0 : true)
-      .map(l => l.atraso ? `
-        <tr>
-          <td><strong>${l.label}</strong></td>
-          <td colspan="2"><strong>${fmtBRL(l.otimista)}</strong></td>
-        </tr>
-      ` : `
+      .filter(l => l.atraso ? (l.atrasados > 0 || l.recebido > 0) : true)
+      .map(l => `
         <tr class="${l.atual ? 'table-active' : ''}">
-          <td><strong>${l.atual ? `${l.label} (este mês)` : l.label}</strong></td>
-          <td>${fmtBRL(l.otimista)}</td>
-          <td>${fmtBRL(l.realista)}</td>
+          <td><strong>${l.atraso ? l.label : (l.atual ? `${l.label} (este mês)` : l.label)}</strong></td>
+          <td>${l.atraso ? '—' : fmtBRL(l.previsto)}</td>
+          <td>${fmtBRL(l.recebido)}</td>
+          <td>${fmtBRL(l.atrasados)}</td>
         </tr>
       `).join('');
 
@@ -902,8 +886,8 @@ const App = (() => {
           </div>
           <div class="col-md-3">
             <div class="stat-card stat-success">
-              <div class="stat-label">Este mês (com o atraso)</div>
-              <div class="stat-value">${fmtBRL(prev.esteMesRealista)}</div>
+              <div class="stat-label">Falta receber este mês</div>
+              <div class="stat-value">${fmtBRL(prev.esteMes)}</div>
             </div>
           </div>
           <div class="col-md-3">
@@ -924,26 +908,27 @@ const App = (() => {
             <thead>
               <tr>
                 <th>Mês</th>
-                <th>Tudo em dia</th>
-                <th>Atrasados rolam</th>
+                <th>Previsto</th>
+                <th>Recebido</th>
+                <th>Atrasados</th>
               </tr>
             </thead>
             <tbody>
               ${linhasHtml}
               <tr>
-                <td><strong>Total até ${monthLabel(prev.ultimoMes)}</strong></td>
-                <td><strong>${fmtBRL(prev.totalOtimista)}</strong></td>
-                <td><strong>${fmtBRL(prev.totalRealista)}</strong></td>
+                <td><strong>Total</strong></td>
+                <td><strong>${fmtBRL(prev.totalPrevisto)}</strong></td>
+                <td><strong>${fmtBRL(prev.totalRecebido)}</strong></td>
+                <td><strong>${fmtBRL(prev.totalAtrasados)}</strong></td>
               </tr>
             </tbody>
           </table>
         </div>
         <p class="text-muted small mt-2 mb-0">
-          <strong>Recebido em ${mesLabelAtual}</strong>: o que entrou de verdade neste mês, pela data do recebimento — é caixa, não previsão, por isso não entra nas colunas abaixo.</p>
-        <p class="text-muted small mt-1 mb-0">
-          <strong>Em atraso</strong>: soma única de tudo que venceu antes de hoje e ainda não foi recebido (inclui os dias já vencidos deste mês).
-          <strong>Tudo em dia</strong>: cada parcela no mês do próprio vencimento, e o que já venceu na linha "Em atraso".
-          <strong>Atrasados rolam</strong>: o que já venceu entra no mês atual, porque é quando dá para esperar o dinheiro.
+          Cada parcela cai no mês do próprio vencimento, em uma coluna só: <strong>Previsto</strong> é o que ainda vai vencer e não foi recebido,
+          <strong>Recebido</strong> é o que já entrou (contado pelo vencimento, não pela data do dinheiro) e <strong>Atrasados</strong> é o que já venceu e não foi recebido.
+          Numa parcela parcial, o que entrou fica em Recebido e o que falta na outra coluna.
+          A linha <strong>Em atraso</strong> reúne os vencimentos anteriores a ${mesLabelAtual}.
           ${prev.fora > 0 ? `Fora da previsão: ${fmtBRL(prev.fora)} vencendo depois de ${monthLabel(prev.ultimoMes)}.` : ''}
         </p>
       </div>
