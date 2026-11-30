@@ -23,7 +23,7 @@ const App = (() => {
   const AUTO_MAX_ARQUIVOS = 5;
   // Mostrado na tela Backup: com o cache do PWA, só assim dá para saber se o
   // aparelho já recebeu a versão nova. Subir junto com VERSAO no sw.js.
-  const APP_VERSAO = 'v26';
+  const APP_VERSAO = 'v27';
 
   // Textos que o app manda pro devedor. Ficam no banco (e no backup), então cada
   // um pode escrever com as próprias palavras; {variaveis} são trocadas na hora
@@ -35,7 +35,8 @@ const App = (() => {
     recibo: 'Oi {nome}, pagamento recebido!\n\nRecebi {valor} em {data_pagamento}, {referencia}.\n{saldo}',
     reciboSaldo: 'Saldo devedor: {saldo}.',
     reciboQuitado: 'Empréstimo quitado — nada mais a receber.',
-    cobrancaDevedor: 'Oi {nome}, tudo bem? Segue o que está em aberto:\n\n{lista}\n\nTotal em aberto: {total}'
+    cobrancaDevedor: 'Oi {nome}, tudo bem? Segue o que está em aberto:\n\n{lista}\n\nTotal em aberto: {total}',
+    extratoDevedor: 'Oi {nome}, tudo bem? Segue o extrato do que você já me pagou:\n\n{lista}\n\nTotal pago: {total}\nSaldo em aberto: {saldo}'
   };
 
   // id do campo no formulário de edição de cada modelo
@@ -46,7 +47,8 @@ const App = (() => {
     recibo: 'msgRecibo',
     reciboSaldo: 'msgReciboSaldo',
     reciboQuitado: 'msgReciboQuitado',
-    cobrancaDevedor: 'msgCobDevedor'
+    cobrancaDevedor: 'msgCobDevedor',
+    extratoDevedor: 'msgExtratoDevedor'
   };
 
   // Troca {chave} pelo valor; chave desconhecida fica como está, para o usuário
@@ -890,6 +892,7 @@ const App = (() => {
       </table>
     `;
     const botoesDevedor = [];
+    botoesDevedor.push({ label: '<i class="bi bi-receipt me-1"></i>Extrato', class: 'btn-outline', onclick: `App.abrirExtratoDevedor(${id})` });
     // Só faz sentido cobrar quem tem algo aberto.
     if (balance.aberto > 0) {
       botoesDevedor.push({ label: '<i class="bi bi-whatsapp me-1"></i>Cobrar tudo', class: 'btn-primary', onclick: `App.abrirCobrancaDevedor(${id})` });
@@ -2325,6 +2328,115 @@ const App = (() => {
     abrirWhatsApp(mensagem, d && (d.whatsapp || d.telefone));
   }
 
+  // Extrato do devedor: todos os recebimentos, de todos os empréstimos dele,
+  // numa linha do tempo só. Responde "quanto eu já te paguei" sem abrir
+  // empréstimo por empréstimo. Parcela antiga (sem `pagamentos`) entra como um
+  // recebimento único no `paid_date`, igual ao que `recebidoCentavos` soma.
+  function getExtratoDevedor(devedorId) {
+    const itens = [];
+    db.emprestimos.filter(e => e.devedor_id === devedorId).forEach(e => {
+      (e.parcelas || []).forEach(p => {
+        const lista = Array.isArray(p.pagamentos) && p.pagamentos.length
+          ? p.pagamentos.map(x => ({ ts: Number(x && x.ts) || 0, centavos: Number(x && x.centavos) || 0 }))
+          : (p.pago ? [{ ts: tsDeDataIso(p.paid_date), centavos: Math.round((Number(p.amount) || 0) * 100) }] : []);
+        lista.forEach(x => {
+          if (x.centavos <= 0) return;
+          itens.push({
+            ts: x.ts,
+            data: isoDeTs(x.ts),
+            centavos: x.centavos,
+            emprestimo_id: e.id,
+            descricao: e.descricao || 'empréstimo',
+            numero: p.numero
+          });
+        });
+      });
+    });
+    // Mais recente em cima, como extrato de banco.
+    itens.sort((a, b) => b.ts - a.ts);
+    return itens;
+  }
+
+  function getExtratoMensagem(devedorId) {
+    const d = getDevedor(devedorId);
+    if (!d) return '';
+
+    const itens = getExtratoDevedor(devedorId);
+    if (!itens.length) return '';
+
+    const totalCentavos = itens.reduce((s, x) => s + x.centavos, 0);
+    const balance = getDevedorBalance(devedorId);
+    // fmtBRL usa espaço não separável (NBSP): normalizar para o texto do
+    // WhatsApp não sair com espaço estranho.
+    const brl = v => fmtBRL(v).replace(/\u00a0/g, ' ');
+
+    return aplicarModelo(getModelos().extratoDevedor, {
+      nome: d.nome || '',
+      quantidade: String(itens.length),
+      total: brl(totalCentavos / 100),
+      saldo: brl(balance.aberto),
+      lista: itens.map(x => `• ${fmtDate(x.data)} — ${brl(x.centavos / 100)} — ${x.numero}ª parcela de ${x.descricao}`).join('\n')
+    });
+  }
+
+  function abrirExtratoDevedor(devedorId) {
+    const d = getDevedor(devedorId);
+    if (!d) return;
+
+    const itens = getExtratoDevedor(devedorId);
+    if (!itens.length) {
+      toast('Nenhum recebimento registrado deste devedor.', 'info');
+      return;
+    }
+
+    const total = itens.reduce((s, x) => s + x.centavos, 0) / 100;
+    const balance = getDevedorBalance(devedorId);
+    // O texto vai no campo (e os botões leem o campo por id), nunca dentro do
+    // onclick: quebra de linha ou aspas no nome/descrição mataria o botão.
+    const body = `
+      <div class="mb-3">
+        <strong>Recebimentos:</strong> ${itens.length} — <strong>Total pago:</strong> ${fmtBRL(total)}
+        ${balance.aberto > 0 ? ` — <strong>Em aberto:</strong> ${fmtBRL(balance.aberto)}` : ''}
+      </div>
+      <div class="table-container mb-4">
+        <table class="table">
+          <thead>
+            <tr><th>Data</th><th>Valor</th><th>Empréstimo</th></tr>
+          </thead>
+          <tbody>
+            ${itens.map(x => `
+              <tr>
+                <td>${fmtDate(x.data)}</td>
+                <td>${fmtBRL(x.centavos / 100)}</td>
+                <td>${x.numero}ª parcela de ${esc(x.descricao)}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <h5 class="mb-0">Modelo de mensagem</h5>
+        <button class="btn btn-sm btn-outline" onclick="App.editarMensagens()">
+          <i class="bi bi-pencil me-1"></i>Editar
+        </button>
+      </div>
+      <textarea id="extratoTexto" class="form-control" rows="8" readonly>${esc(getExtratoMensagem(devedorId))}</textarea>
+    `;
+
+    abrirDepoisDoModalAtual(() => showModal(`Extrato: ${d.nome}`, body, [
+      { label: '<i class="bi bi-whatsapp me-1"></i>Abrir WhatsApp', class: 'btn-primary', onclick: `App.abrirWhatsAppExtrato(${devedorId})` },
+      { label: '<i class="bi bi-clipboard me-1"></i>Copiar', class: 'btn-outline', onclick: 'App.copiarTexto(\'extratoTexto\')' },
+      { label: 'Fechar', class: 'btn-outline', onclick: 'App.closeModal()' }
+    ]));
+  }
+
+  function abrirWhatsAppExtrato(devedorId) {
+    const mensagem = getExtratoMensagem(devedorId);
+    if (!mensagem) return;
+    const d = getDevedor(devedorId);
+    abrirWhatsApp(mensagem, d && (d.whatsapp || d.telefone));
+  }
+
   // Recibo do pagamento: texto pronto para mandar ao devedor, que evita o
   // desgaste do "eu já paguei". Derivado do banco na hora, nunca guardado:
   // reabrir meses depois mostra o saldo atual, não um valor velho.
@@ -2422,6 +2534,7 @@ const App = (() => {
   const AJUDA_MODELOS = 'Cobrança: {nome}, {valor}, {vencimento} (ou {data}), {parcela}, {descricao}, {saldo}. ' +
     'Recibo: {nome}, {valor} (total recebido na parcela), {data_pagamento} (todas as datas quando houve mais de um recebimento), {parcela}, {descricao}, {falta}, {referencia}, {saldo}. ' +
     'Cobrança por devedor: {nome}, {lista} (uma linha por parcela em aberto), {total}, {quantidade}. ' +
+    'Extrato: {nome}, {lista} (uma linha por recebimento), {total} (tudo o que já foi pago), {quantidade}, {saldo} (o que ainda está em aberto). ' +
     'O que estiver entre chaves é trocado pelos dados do empréstimo; o resto é o seu texto.';
 
   function campoModelo(id, rotulo, valor, linhas) {
@@ -2440,6 +2553,8 @@ const App = (() => {
       ${campoModelo('msgCobAssunto', 'Assunto do e-mail', m.cobrancaAssunto, 0)}
       ${campoModelo('msgCobEmail', 'Corpo do e-mail', m.cobrancaEmail, 4)}
       ${campoModelo('msgCobDevedor', 'Cobrança por devedor (todas as parcelas em aberto)', m.cobrancaDevedor, 5)}
+      <h6 class="mb-2 mt-4">Extrato</h6>
+      ${campoModelo('msgExtratoDevedor', 'Extrato do devedor (tudo o que já foi pago)', m.extratoDevedor, 5)}
       <h6 class="mb-2 mt-4">Recibo</h6>
       ${campoModelo('msgRecibo', 'Mensagem do recibo', m.recibo, 5)}
       ${campoModelo('msgReciboSaldo', 'Frase do saldo em aberto', m.reciboSaldo, 0)}
@@ -3752,6 +3867,10 @@ const App = (() => {
     getCobrancaDevedorMensagem,
     abrirCobrancaDevedor,
     abrirWhatsAppCobrancaDevedor,
+    getExtratoDevedor,
+    getExtratoMensagem,
+    abrirExtratoDevedor,
+    abrirWhatsAppExtrato,
     normalizarTelefone,
     abrirEmail,
     abrirEmailCobranca,
